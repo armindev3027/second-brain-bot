@@ -1,11 +1,11 @@
 /**
- * archivist.js — Core Faceted Filing and Retrieval Engine
- * Manages Entities, Projects, Financials, Actions/Reminders, Archive Notes & Conversations
+ * archivist.js — Core Faceted Filing, Retrieval, Reminders & Zero-Token HTML Reports Engine
  */
 import { db } from 'sdk';
-import { eq, and, desc, sql, like, or } from 'sdk/db';
+import { eq, and, desc, sql, like, or, lte } from 'sdk/db';
 import {
   entities,
+  relations,
   projects,
   accounts,
   financials,
@@ -16,8 +16,49 @@ import {
   tokenUsage,
   settings,
 } from '../schema.js';
-import { lte } from 'sdk/db';
-import { formatAmount, toPersianDigits } from './persian.js';
+import {
+  formatAmount,
+  toPersianDigits,
+  formatPersianDate,
+  computeDueTimestamp,
+  normalizePersianText,
+  normalizeTopicKey,
+  getCurrentContext,
+} from './persian.js';
+import { getWeather } from './weather.js';
+import { escapeHtml, sendSafeMessage } from './telegram.js';
+import {
+  KNOWN_BANKS,
+  normalizeAccountName,
+  updateOrSetAccount,
+  executeTransfer,
+  executeFinancialEntry,
+  undoOrDeleteFinancial,
+  updateFinancialEntry,
+} from './finance.js';
+import {
+  findOrCreateEntity,
+  linkEntityRelation,
+  findOrCreateProject,
+  upsertSmartNote,
+  upsertSmartUserFact,
+} from './graph.js';
+import { buildSmartContext } from './context_router.js';
+
+export {
+  KNOWN_BANKS,
+  normalizeAccountName,
+  updateOrSetAccount,
+  executeTransfer,
+  executeFinancialEntry,
+  undoOrDeleteFinancial,
+  updateFinancialEntry,
+  findOrCreateEntity,
+  linkEntityRelation,
+  findOrCreateProject,
+  upsertSmartNote,
+  upsertSmartUserFact,
+};
 
 // ==========================================
 // 1. Session & Conversation Memory Management
@@ -38,16 +79,19 @@ export async function getCurrentSessionId(userId) {
 export async function startNewSession(userId) {
   const current = await getCurrentSessionId(userId);
   const next = current + 1;
-  await db.insert(conversations).values({
-    userId,
-    sessionId: next,
-    role: 'model',
-    content: 'جلسه گفتگوی جدید آغاز شد.',
-  }).run();
+  await db
+    .insert(conversations)
+    .values({
+      userId,
+      sessionId: next,
+      role: 'model',
+      content: 'جلسه گفتگوی جدید آغاز شد.',
+    })
+    .run();
   return next;
 }
 
-export async function getSessionHistory(userId, sessionId, limit = 8) {
+export async function getSessionHistory(userId, sessionId, limit = 6) {
   const rows = await db
     .select()
     .from(conversations)
@@ -61,292 +105,72 @@ export async function getSessionHistory(userId, sessionId, limit = 8) {
 
 export async function recordConversationTurn(userId, sessionId, userText, modelReply) {
   if (userText) {
-    await db.insert(conversations).values({
-      userId,
-      sessionId,
-      role: 'user',
-      content: userText,
-    }).run();
+    await db
+      .insert(conversations)
+      .values({
+        userId,
+        sessionId,
+        role: 'user',
+        content: userText,
+      })
+      .run();
   }
   if (modelReply) {
-    await db.insert(conversations).values({
-      userId,
-      sessionId,
-      role: 'model',
-      content: modelReply,
-    }).run();
+    await db
+      .insert(conversations)
+      .values({
+        userId,
+        sessionId,
+        role: 'model',
+        content: modelReply,
+      })
+      .run();
   }
 }
 
 // ==========================================
-// 2. User Profile (شناخت شما و ترجیحات)
+// 2. User Profile & Entities Compatibility Wrappers
 // ==========================================
 
-export async function recordUserFact(userId, fact, category = 'general') {
-  if (!fact) return;
-  await db.insert(userProfile).values({
-    userId,
-    fact: fact.trim(),
-    category,
-  }).run();
+export async function recordUserFact(userId, fact, category = 'general', topicKey = null) {
+  return upsertSmartUserFact(userId, fact, category, topicKey);
 }
 
 export async function getUserProfileSummary(userId) {
-  const rows = await db
-    .select()
-    .from(userProfile)
-    .where(eq(userProfile.userId, userId))
-    .orderBy(desc(userProfile.createdAt))
-    .limit(15)
-    .all();
-
-  if (!rows || rows.length === 0) return '';
-  return rows.map((r) => `• ${r.fact}`).join('\n');
-}
-
-// ==========================================
-// 3. Entities (شناسنامه افراد، همکاران، مدیران)
-// ==========================================
-
-export async function findOrCreateEntity(userId, name, role = null, traits = null) {
-  if (!name) return null;
-  const cleanName = name.trim();
-
-  const existing = await db
-    .select()
-    .from(entities)
-    .where(
-      and(
-        eq(entities.userId, userId),
-        or(
-          eq(entities.name, cleanName),
-          like(entities.aliases, `%${cleanName}%`)
-        )
-      )
-    )
-    .get();
-
-  if (existing) {
-    const updates = { lastInteractedAt: new Date() };
-    if (role && role !== 'فرد' && role !== 'شخص' && role !== 'person') {
-      updates.role = role;
-      updates.summary = `نقش: ${role}`;
-    }
-    if (traits) {
-      updates.traits = existing.traits ? `${existing.traits} | ${traits}` : traits;
-    }
-    await db.update(entities).set(updates).where(eq(entities.id, existing.id)).run();
-    return { ...existing, ...updates };
-  }
-
-  const cleanRole = (role && role !== 'فرد' && role !== 'شخص' && role !== 'person') ? role : null;
-  const [created] = await db
-    .insert(entities)
-    .values({
-      userId,
-      name: cleanName,
-      aliases: cleanName,
-      type: 'person',
-      role: cleanRole,
-      traits: traits || null,
-      summary: cleanRole ? `نقش: ${cleanRole}` : null,
-      lastInteractedAt: new Date(),
-    })
-    .returning()
-    .run();
-
-  return created;
+  const ctx = await buildSmartContext(userId, '');
+  return ctx.userProfileText;
 }
 
 export async function getRelevantEntitiesContext(userId, text) {
-  const allEntities = await db
-    .select()
-    .from(entities)
-    .where(eq(entities.userId, userId))
-    .all();
+  const ctx = await buildSmartContext(userId, text || '');
+  return ctx.entityContextText;
+}
 
-  if (!allEntities || allEntities.length === 0) return '';
+export async function recordArchiveNote(userId, data) {
+  return upsertSmartNote(userId, data);
+}
 
-  let matched = allEntities.filter((e) => {
-    if (text.includes(e.name)) return true;
-    if (e.aliases && e.aliases.split(',').some((a) => a.trim() && text.includes(a.trim()))) {
-      return true;
-    }
-    return false;
-  });
-
-  // Pronoun resolution: if user used pronouns like "ازش", "بهش", "براش", fallback to the most recently interacted entity!
-  if (matched.length === 0 && /(?:ازش|بهش|باهاش|براش|واسش|اون|کیه|نسبت)/i.test(text)) {
-    const mostRecent = await db
-      .select()
-      .from(entities)
-      .where(eq(entities.userId, userId))
-      .orderBy(desc(entities.lastInteractedAt))
-      .limit(1)
-      .get();
-    if (mostRecent) {
-      matched = [mostRecent];
-    }
-  }
-
-  if (matched.length === 0) return '';
-
-  const cards = [];
-  for (const e of matched) {
-    let card = `[پرونده شخص: ${e.name}]`;
-    if (e.role) card += ` | نسبت/نقش: ${e.role}`;
-    if (e.traits) card += ` | ویژگی‌ها: ${e.traits}`;
-    if (e.summary) card += ` | خلاصه: ${e.summary}`;
-
-    // Fetch financial transactions with this person
-    const personTxs = await db
-      .select()
-      .from(financials)
-      .where(and(eq(financials.userId, userId), eq(financials.personName, e.name)))
-      .orderBy(desc(financials.createdAt))
-      .limit(5)
-      .all();
-
-    if (personTxs && personTxs.length > 0) {
-      card += `\n   تراکنش‌های مالی مرتبط با ${e.name}:`;
-      personTxs.forEach((tx) => {
-        const typeLabel = tx.type === 'income' ? 'دریافتی/واریز' : (tx.type === 'expense' ? 'پرداختی/خرج' : (tx.type === 'receivable' ? 'طلب' : 'بدهی'));
-        const statusText = tx.status === 'completed' ? ' [تسویه‌شده/کامل]' : ' [در صف/تسویه‌نشده]';
-        card += `\n   • ${typeLabel}${statusText}: ${formatAmount(tx.amount)} تومان (${tx.title})`;
-      });
-    }
-    cards.push(card);
-  }
-
-  return cards.join('\n\n');
+export async function getRelevantNotesContext(userId, text) {
+  const ctx = await buildSmartContext(userId, text || '');
+  return ctx.notesContextText;
 }
 
 // ==========================================
-// 4. Projects (پروژه‌ها)
+// 3. Accounts & Financials Compatibility Wrappers
 // ==========================================
-
-export async function findOrCreateProject(userId, name, entityId = null, description = null) {
-  if (!name) return null;
-  const cleanName = name.trim();
-
-  const existing = await db
-    .select()
-    .from(projects)
-    .where(and(eq(projects.userId, userId), eq(projects.name, cleanName)))
-    .get();
-
-  if (existing) {
-    if (entityId && !existing.entityId) {
-      await db.update(projects).set({ entityId }).where(eq(projects.id, existing.id)).run();
-    }
-    return existing;
-  }
-
-  const [created] = await db
-    .insert(projects)
-    .values({
-      userId,
-      name: cleanName,
-      entityId: entityId || null,
-      description: description || null,
-      status: 'active',
-    })
-    .returning()
-    .run();
-
-  return created;
-}
-
-// ==========================================
-// 5. Accounts & Banks (بانک‌ها و موجودی حساب‌ها با نرمال‌سازی دقیق)
-// ==========================================
-
-const KNOWN_BANKS = [
-  'ملی', 'صادرات', 'ملت', 'تجارت', 'سپه', 'کشاورزی', 'مسکن',
-  'سامان', 'پاسارگاد', 'پارسیان', 'خاورمیانه', 'سینا', 'بلو',
-  'رسالت', 'مهر ایران', 'آینده', 'شهر', 'دی', 'ایران زمین',
-  'گردشگری', 'سرمایه', 'کارآفرین', 'پست بانک', 'توسعه تعاون', 'رفاه'
-];
-
-export function normalizeAccountName(rawName) {
-  if (!rawName) return null;
-  let clean = rawName.trim().replace(/^بانک\s+/, '').replace(/\s+من$/, '').replace(/^حساب\s+/, '');
-  
-  // Reject garbage names generated by confused LLMs
-  const garbage = ['مغز دوم', 'متفرقه', 'اصلاح', 'تراکنش', 'بانک', 'حساب', 'نامشخص', 'دستیار'];
-  if (garbage.includes(clean)) return null;
-
-  for (const b of KNOWN_BANKS) {
-    if (clean.includes(b) || b.includes(clean)) {
-      return b;
-    }
-  }
-  return clean;
-}
-
-export async function updateOrSetAccount(userId, accountName, newBalance = null, delta = 0) {
-  const cleanName = normalizeAccountName(accountName);
-  if (!cleanName) return null;
-
-  const existing = await db
-    .select()
-    .from(accounts)
-    .where(and(eq(accounts.userId, userId), eq(accounts.name, cleanName)))
-    .get();
-
-  if (existing) {
-    const finalBalance = newBalance !== null ? Number(newBalance) : (existing.balance + delta);
-    await db
-      .update(accounts)
-      .set({ balance: finalBalance, updatedAt: new Date() })
-      .where(eq(accounts.id, existing.id))
-      .run();
-    return { ...existing, balance: finalBalance };
-  }
-
-  const initialBalance = newBalance !== null ? Number(newBalance) : delta;
-  const [created] = await db
-    .insert(accounts)
-    .values({
-      userId,
-      name: cleanName,
-      balance: initialBalance,
-      currency: 'تومان',
-    })
-    .returning()
-    .run();
-
-  return created;
-}
 
 export async function transferBetweenAccounts(userId, fromBank, toBank, amount) {
-  const cleanFrom = normalizeAccountName(fromBank);
-  const cleanTo = normalizeAccountName(toBank);
-  const numAmount = Number(amount);
-  if (!cleanFrom || !cleanTo || isNaN(numAmount) || numAmount <= 0) return null;
+  const res = await executeTransfer(userId, userId, {
+    fromAccount: fromBank,
+    toAccount: toBank,
+    amount,
+  });
+  return res ? res.transaction : null;
+}
 
-  // 1. Deduct from source bank
-  await updateOrSetAccount(userId, cleanFrom, null, -numAmount);
-  // 2. Add to destination bank
-  await updateOrSetAccount(userId, cleanTo, null, numAmount);
-
-  // 3. Record financial transaction
-  const [created] = await db
-    .insert(financials)
-    .values({
-      userId,
-      chatId: userId,
-      type: 'expense',
-      title: `انتقال از ${cleanFrom} به ${cleanTo}`,
-      amount: numAmount,
-      accountName: cleanFrom,
-      status: 'completed',
-      notes: `انتقال وجه بین بانکی از حساب ${cleanFrom} به ${cleanTo}`,
-    })
-    .returning()
-    .run();
-
-  return created;
+export async function recordFinancial(userId, chatId, data) {
+  const res = await executeFinancialEntry(userId, chatId, data);
+  return res ? res.transaction : null;
 }
 
 export async function getAccountsSummary(userId, requestedBank = null) {
@@ -354,144 +178,44 @@ export async function getAccountsSummary(userId, requestedBank = null) {
 
   if (!rows || rows.length === 0) {
     if (requestedBank) {
-      return `برای بانک ${requestedBank} موجودی یا حسابی ثبت نکردی. هنوز حسابی در سیستم نداری.`;
+      return `برای بانک ${escapeHtml(requestedBank)} موجودی ثبت نشده است. هنوز حسابی در سیستم نداری.`;
     }
     return `هنوز هیچ حساب یا موجودی بانکی ثبت نکرده‌ای.`;
   }
 
   if (requestedBank) {
-    const matched = rows.find((r) => r.name.includes(requestedBank) || requestedBank.includes(r.name));
+    const matched = rows.find(
+      (r) => r.name.includes(requestedBank) || requestedBank.includes(r.name)
+    );
     if (matched) {
-      return `🏦 موجودی ثبت‌شده بانک ${matched.name}: ${formatAmount(matched.balance)} تومان است.`;
+      return `🏦 موجودی ثبت‌شده بانک <b>${escapeHtml(matched.name)}</b>: <b>${formatAmount(matched.balance)} تومان</b> است.`;
     } else {
-      const otherBanks = rows.map((r) => `• بانک ${r.name}: ${formatAmount(r.balance)} تومان`).join('\n');
-      return `برای بانک ${requestedBank} موجودی یا حسابی ثبت نکردی.\n\nموجودی حساب‌های ثبت‌شده شما:\n${otherBanks}`;
+      const otherBanks = rows
+        .map((r) => `• بانک ${escapeHtml(r.name)}: ${formatAmount(r.balance)} تومان`)
+        .join('\n');
+      return `برای بانک ${escapeHtml(requestedBank)} موجودی ثبت نشده است.\n\nموجودی حساب‌های ثبت‌شده شما:\n${otherBanks}`;
     }
   }
 
-  let text = '🏦 *موجودی حساب‌ها و بانک‌های شما:*\n';
+  let text = '🏦 <b>موجودی حساب‌ها و بانک‌های شما:</b>\n';
   rows.forEach((r) => {
-    text += `\n• *بانک ${r.name}:* ${formatAmount(r.balance)} تومان`;
+    text += `\n• <b>بانک ${escapeHtml(r.name)}:</b> ${formatAmount(r.balance)} تومان`;
   });
   return text;
-}
-
-// ==========================================
-// 6. Financials (حساب و کتاب، خرج، بدهی، طلب)
-// ==========================================
-
-export async function recordFinancial(userId, chatId, data) {
-  const { type, title, amount, entityId, projectId, personName, accountName, newBalance, dueDate, notes } = data;
-  const numAmount = Number(amount) || 0;
-
-  // Handle debt / receivable repayments & settlements
-  if (personName && (type === 'receivable_repayment' || (type === 'income' && /پس داد|تسویه|طلب|بازپرداخت/i.test(title || notes || '')))) {
-    // Someone paid back money they owed us: reduce pending receivables
-    const pendingReceivables = await db
-      .select()
-      .from(financials)
-      .where(
-        and(
-          eq(financials.userId, userId),
-          eq(financials.type, 'receivable'),
-          eq(financials.status, 'pending'),
-          like(financials.personName, `%${personName}%`)
-        )
-      )
-      .orderBy(financials.createdAt)
-      .all();
-
-    let remainingToDeduct = numAmount;
-    for (const rec of pendingReceivables) {
-      if (remainingToDeduct <= 0) break;
-      if (rec.amount <= remainingToDeduct) {
-        remainingToDeduct -= rec.amount;
-        await db.update(financials).set({ status: 'completed' }).where(eq(financials.id, rec.id)).run();
-      } else {
-        const newRem = rec.amount - remainingToDeduct;
-        remainingToDeduct = 0;
-        await db.update(financials).set({ amount: newRem }).where(eq(financials.id, rec.id)).run();
-      }
-    }
-  } else if (personName && (type === 'debt_repayment' || (type === 'expense' && /پس دادم|تسویه|بدهی|قرضم/i.test(title || notes || '')))) {
-    // We paid back money we owed someone: reduce pending debts
-    const pendingDebts = await db
-      .select()
-      .from(financials)
-      .where(
-        and(
-          eq(financials.userId, userId),
-          eq(financials.type, 'debt'),
-          eq(financials.status, 'pending'),
-          like(financials.personName, `%${personName}%`)
-        )
-      )
-      .orderBy(financials.createdAt)
-      .all();
-
-    let remainingToDeduct = numAmount;
-    for (const debt of pendingDebts) {
-      if (remainingToDeduct <= 0) break;
-      if (debt.amount <= remainingToDeduct) {
-        remainingToDeduct -= debt.amount;
-        await db.update(financials).set({ status: 'completed' }).where(eq(financials.id, debt.id)).run();
-      } else {
-        const newRem = debt.amount - remainingToDeduct;
-        remainingToDeduct = 0;
-        await db.update(financials).set({ amount: newRem }).where(eq(financials.id, debt.id)).run();
-      }
-    }
-  }
-
-  // If bank/account mentioned, update account balance with normalized bank name
-  let cleanAccountName = null;
-  if (accountName) {
-    cleanAccountName = normalizeAccountName(accountName);
-    if (cleanAccountName) {
-      if (newBalance !== null && newBalance !== undefined && Number(newBalance) > 0) {
-        await updateOrSetAccount(userId, cleanAccountName, Number(newBalance));
-      } else if (Number(amount) > 0) {
-        const delta = type === 'income' ? Number(amount) : -Number(amount);
-        await updateOrSetAccount(userId, cleanAccountName, null, delta);
-      }
-    }
-  }
-
-  const isRepayment = type === 'receivable_repayment' || type === 'debt_repayment' || /پس داد|تسویه/i.test(title || '');
-
-  const [created] = await db
-    .insert(financials)
-    .values({
-      userId,
-      chatId,
-      type: (type === 'receivable_repayment' ? 'income' : (type === 'debt_repayment' ? 'expense' : (type || 'expense'))),
-      title: title || 'تراکنش مالی',
-      amount: numAmount,
-      accountName: cleanAccountName || null,
-      entityId: entityId || null,
-      projectId: projectId || null,
-      personName: personName || null,
-      status: isRepayment ? 'completed' : 'pending',
-      dueDate: dueDate || null,
-      notes: notes || null,
-    })
-    .returning()
-    .run();
-
-  return created;
 }
 
 export async function getFinancialSummary(userId, personName = null) {
   const rows = await db.select().from(financials).where(eq(financials.userId, userId)).all();
   const bankRows = await db.select().from(accounts).where(eq(accounts.userId, userId)).all();
 
-  let totalIncome = 0; // واریزی‌ها و درآمد
-  let totalExpenses = 0; // هزینه‌ها و خرج‌ها
-  let totalDebts = 0; // بدهی من به دیگران
-  let totalReceivables = 0; // طلب من از دیگران
+  let totalIncome = 0;
+  let totalExpenses = 0;
+  let totalDebts = 0;
+  let totalReceivables = 0;
 
   for (const r of rows) {
     if (personName && r.personName && !r.personName.includes(personName)) continue;
+    // Note: type === 'transfer' is excluded from income & expenses!
     if (r.type === 'income') totalIncome += r.amount;
     if (r.type === 'expense') totalExpenses += r.amount;
     if (r.type === 'debt' && r.status === 'pending') totalDebts += r.amount;
@@ -501,53 +225,65 @@ export async function getFinancialSummary(userId, personName = null) {
   const balance = totalIncome - totalExpenses;
   const balanceSign = balance >= 0 ? '+' : '';
 
-  let text = '📊 *خلاصه حساب‌وکتاب مالی:*';
-  if (personName) text = `📊 *خلاصه مالی مرتبط با ${personName}:*`;
-  text += `\n💰 *مجموع ورودی‌ها / درآمد:* ${formatAmount(totalIncome)} تومان`;
-  text += `\n💸 *مجموع هزینه‌ها / خرج:* ${formatAmount(totalExpenses)} تومان`;
-  text += `\n💳 *مانده و تراز حساب:* ${balanceSign}${formatAmount(balance)} تومان`;
+  let text = '📊 <b>خلاصه حساب‌وکتاب مالی:</b>';
+  if (personName) text = `📊 <b>خلاصه مالی مرتبط با ${escapeHtml(personName)}:</b>`;
+  text += `\n💰 <b>مجموع ورودی‌ها / درآمد:</b> ${formatAmount(totalIncome)} تومان`;
+  text += `\n💸 <b>مجموع هزینه‌ها / خرج:</b> ${formatAmount(totalExpenses)} تومان`;
+  text += `\n💳 <b>مانده تراز (درآمد منهای خرج):</b> ${balanceSign}${formatAmount(balance)} تومان`;
 
   if (bankRows && bankRows.length > 0) {
-    text += `\n\n🏦 *موجودی تفکیکی بانک‌ها:*`;
+    text += `\n\n🏦 <b>موجودی تفکیکی بانک‌ها:</b>`;
     bankRows.forEach((b) => {
-      text += `\n• بانک ${b.name}: ${formatAmount(b.balance)} تومان`;
+      text += `\n• بانک ${escapeHtml(b.name)}: ${formatAmount(b.balance)} تومان`;
     });
   }
 
   text += `\n──────────────────`;
-  text += `\n🟢 *طلب‌های وصول‌نشده:* ${formatAmount(totalReceivables)} تومان`;
-  text += `\n🔴 *بدهی‌های پرداخت‌نشده:* ${formatAmount(totalDebts)} تومان`;
+  text += `\n🟢 <b>طلب‌های وصول‌نشده:</b> ${formatAmount(totalReceivables)} تومان`;
+  text += `\n🔴 <b>بدهی‌های پرداخت‌نشده:</b> ${formatAmount(totalDebts)} تومان`;
   return text;
 }
 
 // ==========================================
-// 7. Actions (موعدها و یادآوری‌های سر ساعت با رفع تکرار و زمان‌بندی تلگرام)
+// 4. Actions & Reminders (Deterministic Jalali & Queue Scheduling)
 // ==========================================
 
-export async function recordAction(userId, chatId, data, api = null) {
-  const { title, type, dueAt, dueTimestamp, entityId, projectId, notes } = data;
-  if (!title) return null;
+export async function recordAction(userId, chatId, data) {
+  const {
+    title,
+    type = 'reminder',
+    dueAt,
+    dueTimestamp,
+    relativeMinutes,
+    jalaliDate,
+    gregorianDate,
+    timeStr,
+    recurrence = null,
+    entityId,
+    projectId,
+    notes,
+  } = data;
 
+  if (!title || !title.trim()) return null;
   const cleanTitle = title.trim();
   const nowUnix = Math.floor(Date.now() / 1000);
-  let calculatedTimestamp = dueTimestamp;
 
-  // Calculate timestamp from relative text if needed
-  if (!calculatedTimestamp || calculatedTimestamp <= nowUnix) {
-    if (dueAt && dueAt.includes('دقیقه')) {
-      const minMatch = dueAt.match(/(\d+)\s*دقیقه/);
-      const mins = minMatch ? parseInt(minMatch[1], 10) : 3;
-      calculatedTimestamp = nowUnix + mins * 60;
-    } else if (dueAt && dueAt.includes('ساعت')) {
-      const hrMatch = dueAt.match(/(\d+)\s*ساعت/);
-      const hrs = hrMatch ? parseInt(hrMatch[1], 10) : 1;
-      calculatedTimestamp = nowUnix + hrs * 3600;
-    } else {
-      calculatedTimestamp = nowUnix + 180; // 3 minutes default
-    }
-  }
+  const computed = computeDueTimestamp(
+    {
+      relativeMinutes,
+      jalaliDate,
+      gregorianDate,
+      timeStr,
+      dueAt,
+      dueTimestamp,
+    },
+    nowUnix
+  );
 
-  // Deduplication check: Do not insert if an active similar reminder already exists!
+  const calculatedTimestamp = computed.dueTimestamp;
+  const readableDueAt = dueAt && !/^\d+$/.test(dueAt) ? dueAt : computed.dueAt;
+
+  // Deduplication check: avoid duplicate active reminder with same title within 1 hour
   const existingList = await db
     .select()
     .from(actions)
@@ -561,71 +297,132 @@ export async function recordAction(userId, chatId, data, api = null) {
     .all();
 
   const isDuplicate = (existingList || []).some((ex) => {
-    // If same title and scheduled within 1 hour
     if (!calculatedTimestamp || !ex.dueTimestamp) return true;
-    if (Math.abs((ex.dueTimestamp || 0) - calculatedTimestamp) < 3600) {
-      return true;
-    }
-    return false;
+    return Math.abs((ex.dueTimestamp || 0) - calculatedTimestamp) < 3600;
   });
 
   if (isDuplicate) {
-    console.log(`Action "${cleanTitle}" already exists, skipping duplicate.`);
     return existingList[0];
   }
 
-  // Native Telegram Scheduled Message Delivery!
-  let telegramScheduled = false;
-  if (api && calculatedTimestamp > nowUnix + 5) {
-    try {
-      await api.sendMessage({
-        chat_id: chatId,
-        text: `⏰ *یادآوری سر موعد:*\n\n📌 *${cleanTitle}*${notes ? `\n📝 ${notes}` : ''}`,
-        parse_mode: 'Markdown',
-        schedule_date: calculatedTimestamp,
-      });
-      telegramScheduled = true;
-    } catch (schedErr) {
-      console.warn('Native Telegram scheduling fallback to DB queue:', schedErr.message);
-    }
+  // IMPORTANT: Never call api.sendMessage with schedule_date (Telegram Bot API ignores schedule_date
+  // and sends immediately!). Instead, store with isNotified = 0 so cron / in-band delivery handles it at the due time.
+  let created;
+  try {
+    [created] = await db
+      .insert(actions)
+      .values({
+        userId,
+        chatId: chatId || userId,
+        title: cleanTitle,
+        type: type || 'reminder',
+        dueAt: readableDueAt,
+        dueTimestamp: calculatedTimestamp,
+        recurrence: recurrence || null,
+        entityId: entityId || null,
+        projectId: projectId || null,
+        isNotified: 0,
+        isCompleted: 0,
+        notes: notes || null,
+      })
+      .returning()
+      .run();
+  } catch {
+    // Fallback if recurrence column isn't migrated yet
+    [created] = await db
+      .insert(actions)
+      .values({
+        userId,
+        chatId: chatId || userId,
+        title: cleanTitle,
+        type: type || 'reminder',
+        dueAt: readableDueAt,
+        dueTimestamp: calculatedTimestamp,
+        entityId: entityId || null,
+        projectId: projectId || null,
+        isNotified: 0,
+        isCompleted: 0,
+        notes: notes || null,
+      })
+      .returning()
+      .run();
   }
-
-  const [created] = await db
-    .insert(actions)
-    .values({
-      userId,
-      chatId,
-      title: cleanTitle,
-      type: type || 'reminder',
-      dueAt: dueAt || 'به زودی',
-      dueTimestamp: calculatedTimestamp,
-      entityId: entityId || null,
-      projectId: projectId || null,
-      isNotified: telegramScheduled ? 1 : 0,
-      isCompleted: 0,
-      notes: notes || null,
-    })
-    .returning()
-    .run();
 
   return created;
 }
 
-export async function getActiveRemindersSummary(userId) {
+export async function updateActionEntry(userId, actionId, patch = {}) {
+  const existing = await db
+    .select()
+    .from(actions)
+    .where(and(eq(actions.userId, userId), eq(actions.id, Number(actionId))))
+    .get();
+
+  if (!existing) return null;
+
   const nowUnix = Math.floor(Date.now() / 1000);
+  let nextDueTimestamp = existing.dueTimestamp;
+  let nextDueAt = patch.dueAt || existing.dueAt;
+
+  if (
+    patch.relativeMinutes ||
+    patch.jalaliDate ||
+    patch.gregorianDate ||
+    patch.timeStr ||
+    patch.dueAt ||
+    patch.dueTimestamp
+  ) {
+    const computed = computeDueTimestamp(patch, nowUnix);
+    nextDueTimestamp = computed.dueTimestamp;
+    nextDueAt = patch.dueAt || computed.dueAt;
+  }
+
+  const updates = {
+    title: patch.title ? patch.title.trim() : existing.title,
+    dueAt: nextDueAt,
+    dueTimestamp: nextDueTimestamp,
+    isCompleted:
+      patch.isCompleted !== undefined ? Number(patch.isCompleted) : existing.isCompleted,
+    isNotified: nextDueTimestamp > nowUnix ? 0 : existing.isNotified,
+    notes: patch.notes !== undefined ? patch.notes : existing.notes,
+  };
+
+  await db.update(actions).set(updates).where(eq(actions.id, existing.id)).run();
+  return { ...existing, ...updates };
+}
+
+export async function snoozeAction(userId, actionId, minutes = 15) {
+  const existing = await db
+    .select()
+    .from(actions)
+    .where(and(eq(actions.userId, userId), eq(actions.id, Number(actionId))))
+    .get();
+
+  if (!existing) return null;
+
+  const nowUnix = Math.floor(Date.now() / 1000);
+  const nextTs = nowUnix + Number(minutes) * 60;
+  const nextDueAt = formatPersianDate(nextTs);
+
+  await db
+    .update(actions)
+    .set({
+      dueTimestamp: nextTs,
+      dueAt: nextDueAt,
+      isNotified: 0,
+      isCompleted: 0,
+    })
+    .where(eq(actions.id, existing.id))
+    .run();
+
+  return { ...existing, dueTimestamp: nextTs, dueAt: nextDueAt, isNotified: 0 };
+}
+
+export async function getActiveRemindersSummary(userId) {
   const rows = await db
     .select()
     .from(actions)
-    .where(
-      and(
-        eq(actions.userId, userId),
-        eq(actions.isCompleted, 0),
-        or(
-          sql`${actions.dueTimestamp} IS NULL`,
-          sql`${actions.dueTimestamp} > ${nowUnix}`
-        )
-      )
-    )
+    .where(and(eq(actions.userId, userId), eq(actions.isCompleted, 0)))
     .orderBy(actions.dueTimestamp)
     .limit(10)
     .all();
@@ -634,9 +431,9 @@ export async function getActiveRemindersSummary(userId) {
     return 'در حال حاضر هیچ یادآور یا موعد فعالی در لیست نداری.';
   }
 
-  let text = '⏰ *یادآورها و موعدهای فعال شما:*\n';
+  let text = '⏰ <b>یادآورها و موعدهای فعال شما:</b>\n';
   rows.forEach((r, idx) => {
-    text += `\n${toPersianDigits(idx + 1)}. *${r.title}* (موعد: ${toPersianDigits(r.dueAt || 'نامشخص')})`;
+    text += `\n${toPersianDigits(idx + 1)}. <b>${escapeHtml(r.title)}</b> (موعد: ${toPersianDigits(escapeHtml(r.dueAt || 'نامشخص'))})`;
   });
   return text;
 }
@@ -650,6 +447,7 @@ export async function checkAndDeliverDueReminders(api, userId, chatId) {
       and(
         eq(actions.userId, userId),
         eq(actions.isNotified, 0),
+        eq(actions.isCompleted, 0),
         sql`${actions.dueTimestamp} IS NOT NULL`,
         lte(actions.dueTimestamp, now)
       )
@@ -658,21 +456,55 @@ export async function checkAndDeliverDueReminders(api, userId, chatId) {
 
   for (const item of due) {
     try {
-      let text = `⏰ *یادآوری سر موعد:*\n\n📌 *${item.title}*`;
-      if (item.dueAt) text += `\n📅 موعد: ${item.dueAt}`;
-      if (item.notes) text += `\n📝 ${item.notes}`;
+      let text = `⏰ <b>یادآوری سر موعد:</b>\n\n📌 <b>${escapeHtml(item.title)}</b>`;
+      if (item.dueAt) text += `\n📅 موعد: ${escapeHtml(toPersianDigits(item.dueAt))}`;
+      if (item.notes) text += `\n📝 ${escapeHtml(item.notes)}`;
 
-      await api.sendMessage({
-        chat_id: chatId,
+      const keyboard = {
+        inline_keyboard: [
+          [
+            { text: '✅ انجام شد', callback_data: `act:done:${item.id}:1:active` },
+            { text: '💤 تعویق ۱۵ دقیقه', callback_data: `act:snooze:${item.id}:15` },
+            { text: '💤 ۱ ساعت', callback_data: `act:snooze:${item.id}:60` },
+          ],
+        ],
+      };
+
+      await sendSafeMessage(api, {
+        chat_id: chatId || item.chatId,
         text,
-        parse_mode: 'Markdown',
+        reply_markup: keyboard,
       });
 
-      await db
-        .update(actions)
-        .set({ isNotified: 1 })
-        .where(eq(actions.id, item.id))
-        .run();
+      // Handle recurring reminders automatically
+      if (item.recurrence === 'daily') {
+        const nextTs = (item.dueTimestamp || now) + 86400;
+        await db
+          .update(actions)
+          .set({ dueTimestamp: nextTs, dueAt: formatPersianDate(nextTs), isNotified: 0 })
+          .where(eq(actions.id, item.id))
+          .run();
+      } else if (item.recurrence === 'weekly') {
+        const nextTs = (item.dueTimestamp || now) + 7 * 86400;
+        await db
+          .update(actions)
+          .set({ dueTimestamp: nextTs, dueAt: formatPersianDate(nextTs), isNotified: 0 })
+          .where(eq(actions.id, item.id))
+          .run();
+      } else if (item.recurrence === 'monthly') {
+        const nextTs = (item.dueTimestamp || now) + 30 * 86400;
+        await db
+          .update(actions)
+          .set({ dueTimestamp: nextTs, dueAt: formatPersianDate(nextTs), isNotified: 0 })
+          .where(eq(actions.id, item.id))
+          .run();
+      } else {
+        await db
+          .update(actions)
+          .set({ isNotified: 1 })
+          .where(eq(actions.id, item.id))
+          .run();
+      }
     } catch (err) {
       console.warn('Error delivering in-band reminder:', err);
     }
@@ -680,76 +512,23 @@ export async function checkAndDeliverDueReminders(api, userId, chatId) {
 }
 
 // ==========================================
-// 7. Archive Notes (جلسات و نکات مذاکرات و حافظه آزاد)
-// ==========================================
-
-export async function recordArchiveNote(userId, data) {
-  const { title, content, entityId, projectId, category } = data;
-
-  const [created] = await db
-    .insert(archiveNotes)
-    .values({
-      userId,
-      title: title || 'یادداشت',
-      content: content || '',
-      entityId: entityId || null,
-      projectId: projectId || null,
-      category: category || 'general',
-    })
-    .returning()
-    .run();
-
-  return created;
-}
-
-export async function getRelevantNotesContext(userId, text) {
-  const notes = await db
-    .select()
-    .from(archiveNotes)
-    .where(eq(archiveNotes.userId, userId))
-    .orderBy(desc(archiveNotes.createdAt))
-    .limit(20)
-    .all();
-
-  if (!notes || notes.length === 0) return '';
-
-  const words = text
-    .split(/\s+/)
-    .map((w) => w.trim().replace(/[؟?!.,،]/g, ''))
-    .filter((w) => w.length > 2);
-
-  const matched = notes.filter((n) => {
-    const combined = `${n.title} ${n.content}`.toLowerCase();
-    return words.some((w) => combined.includes(w.toLowerCase()));
-  });
-
-  const results = matched.length > 0 ? matched.slice(0, 5) : (/(?:کجا|چی بود|کجاست|یادداشت|ایده|سوییچ|کلید|پاسپورت|مدارک|چمدون|گاوصندوق|رمز|پسورد|پروژه)/i.test(text) ? notes.slice(0, 5) : []);
-
-  if (results.length === 0) return '';
-
-  return results
-    .map((n) => `• [یادداشت: ${n.title}] ${n.content}`)
-    .join('\n');
-}
-
-// ==========================================
-// 8. Quick Reports & Interactive Pagination (گزارش‌های تفکیکی و صفحه‌بندی‌شده)
+// 5. Interactive Paginated HTML Reports (Zero-Token)
 // ==========================================
 
 export async function toggleActionCompleted(userId, actionId, targetStatus = null) {
   const existing = await db
     .select()
     .from(actions)
-    .where(and(eq(actions.userId, userId), eq(actions.id, actionId)))
+    .where(and(eq(actions.userId, userId), eq(actions.id, Number(actionId))))
     .get();
 
   if (!existing) return null;
 
-  const nextStatus = targetStatus !== null ? targetStatus : (existing.isCompleted ? 0 : 1);
+  const nextStatus = targetStatus !== null ? targetStatus : existing.isCompleted ? 0 : 1;
   await db
     .update(actions)
     .set({ isCompleted: nextStatus })
-    .where(eq(actions.id, actionId))
+    .where(eq(actions.id, existing.id))
     .run();
 
   return { ...existing, isCompleted: nextStatus };
@@ -758,7 +537,7 @@ export async function toggleActionCompleted(userId, actionId, targetStatus = nul
 export async function deleteAction(userId, actionId) {
   await db
     .delete(actions)
-    .where(and(eq(actions.userId, userId), eq(actions.id, actionId)))
+    .where(and(eq(actions.userId, userId), eq(actions.id, Number(actionId))))
     .run();
 }
 
@@ -766,7 +545,6 @@ export async function getActionsPaginatedReport(userId, page = 1, filter = 'acti
   const PAGE_SIZE = 4;
   page = Math.max(1, parseInt(page, 10) || 1);
 
-  // Total counts for badges
   const [totalActive, totalCompleted, totalAll] = await Promise.all([
     db.$count(actions, and(eq(actions.userId, userId), eq(actions.isCompleted, 0))),
     db.$count(actions, and(eq(actions.userId, userId), eq(actions.isCompleted, 1))),
@@ -786,18 +564,17 @@ export async function getActionsPaginatedReport(userId, page = 1, filter = 'acti
     orderCond = desc(actions.createdAt);
     filterTitle = 'همه موارد 📋';
   } else {
-    // default 'active'
     whereCond = and(eq(actions.userId, userId), eq(actions.isCompleted, 0));
     orderCond = actions.dueTimestamp;
     filterTitle = 'در صف و فعال ⏳';
   }
 
-  const currentCount = filter === 'completed' ? totalCompleted : (filter === 'all' ? totalAll : totalActive);
+  const currentCount =
+    filter === 'completed' ? totalCompleted : filter === 'all' ? totalAll : totalActive;
   const totalPages = Math.max(1, Math.ceil(currentCount / PAGE_SIZE));
   if (page > totalPages) page = totalPages;
 
   const offset = (page - 1) * PAGE_SIZE;
-
   const rows = await db
     .select()
     .from(actions)
@@ -808,82 +585,95 @@ export async function getActionsPaginatedReport(userId, page = 1, filter = 'acti
     .all();
 
   let text =
-    `⏰ *کارها، اعلان‌ها و موعدها*\n\n` +
-    `📊 *آمار:* ${toPersianDigits(totalActive)} فعال | ${toPersianDigits(totalCompleted)} انجام‌شده\n` +
-    `🏷 *نمایش:* ${filterTitle}\n` +
+    `⏰ <b>کارها، اعلان‌ها و موعدها</b>\n\n` +
+    `📊 <b>آمار:</b> ${toPersianDigits(totalActive)} فعال | ${toPersianDigits(totalCompleted)} انجام‌شده\n` +
+    `🏷 <b>نمایش:</b> ${filterTitle}\n` +
     `──────────────────\n`;
 
   if (!rows || rows.length === 0) {
-    text += `\n_هیچ موردی در این دسته‌بندی وجود ندارد._\n`;
+    text += `\n<i>هیچ موردی در این دسته‌بندی وجود ندارد.</i>\n`;
   } else {
     rows.forEach((r, idx) => {
       const itemNum = toPersianDigits(offset + idx + 1);
       const isDone = r.isCompleted === 1;
-      const statusIcon = isDone ? '✅' : (r.isNotified === 1 ? '🔔' : '⏳');
-      const statusText = isDone ? 'انجام شد' : (r.isNotified === 1 ? 'ارسال‌شده به تلگرام' : 'در صف موعد');
+      const statusIcon = isDone ? '✅' : r.isNotified === 1 ? '🔔' : '⏳';
+      const statusText = isDone
+        ? 'انجام شد'
+        : r.isNotified === 1
+        ? 'اعلام‌شده'
+        : 'در صف موعد';
 
-      text += `\n${itemNum}. ${statusIcon} *${r.title}*`;
-      if (r.dueAt) text += `\n   📅 موعد: ${toPersianDigits(r.dueAt)}`;
-      text += `\n   وضعیت: _${statusText}_`;
-      if (r.notes) text += `\n   📝 ${r.notes}`;
+      text += `\n${itemNum}. ${statusIcon} <b>${escapeHtml(r.title)}</b> <code>[#${r.id}]</code>`;
+      if (r.dueAt) text += `\n   📅 موعد: ${escapeHtml(toPersianDigits(r.dueAt))}`;
+      if (r.recurrence) text += ` (تکرار: ${escapeHtml(r.recurrence)})`;
+      text += `\n   وضعیت: <i>${statusText}</i>`;
+      if (r.notes) text += `\n   📝 ${escapeHtml(r.notes)}`;
       text += '\n';
     });
   }
 
-  text += `──────────────────\n📄 *صفحه ${toPersianDigits(page)} از ${toPersianDigits(totalPages)}* (مجموع: ${toPersianDigits(currentCount)} مورد)`;
+  text += `──────────────────\n📄 <b>صفحه ${toPersianDigits(page)} از ${toPersianDigits(totalPages)}</b> (مجموع: ${toPersianDigits(currentCount)} مورد)`;
 
   const inline_keyboard = [];
 
-  // Item actions
   if (rows && rows.length > 0) {
     for (const r of rows) {
       const btnRow = [];
       if (r.isCompleted === 0) {
-        btnRow.push({ text: `✅ انجام شد #${r.id}`, callback_data: `act:done:${r.id}:${page}:${filter}` });
+        btnRow.push({
+          text: `✅ انجام شد #${r.id}`,
+          callback_data: `act:done:${r.id}:${page}:${filter}`,
+        });
+        btnRow.push({
+          text: `💤 +۱ ساعت`,
+          callback_data: `act:snooze:${r.id}:60`,
+        });
       } else {
-        btnRow.push({ text: `↩️ فعال‌سازی #${r.id}`, callback_data: `act:reopen:${r.id}:${page}:${filter}` });
+        btnRow.push({
+          text: `↩️ فعال‌سازی #${r.id}`,
+          callback_data: `act:reopen:${r.id}:${page}:${filter}`,
+        });
       }
-      btnRow.push({ text: `🗑 حذف #${r.id}`, callback_data: `act:del:${r.id}:${page}:${filter}` });
+      btnRow.push({
+        text: `🗑 حذف #${r.id}`,
+        callback_data: `act:del:${r.id}:${page}:${filter}`,
+      });
       inline_keyboard.push(btnRow);
     }
   }
 
-  // Pagination controls
   if (totalPages > 1) {
     const navRow = [];
     if (page < totalPages) {
       navRow.push({ text: '◀️ بعدی', callback_data: `act:page:${page + 1}:${filter}` });
     }
-    navRow.push({ text: `📄 ${toPersianDigits(page)} / ${toPersianDigits(totalPages)}`, callback_data: `act:page:${page}:${filter}` });
+    navRow.push({
+      text: `📄 ${toPersianDigits(page)} / ${toPersianDigits(totalPages)}`,
+      callback_data: `act:page:${page}:${filter}`,
+    });
     if (page > 1) {
       navRow.push({ text: 'قبلی ▶️', callback_data: `act:page:${page - 1}:${filter}` });
     }
     inline_keyboard.push(navRow);
   }
 
-  // Tabs
-  const tabRow = [
+  inline_keyboard.push([
     { text: (filter === 'active' ? '• ' : '') + '⏳ در صف', callback_data: `act:tab:active:1` },
-    { text: (filter === 'completed' ? '• ' : '') + '✅ انجام‌شده', callback_data: `act:tab:completed:1` },
+    {
+      text: (filter === 'completed' ? '• ' : '') + '✅ انجام‌شده',
+      callback_data: `act:tab:completed:1`,
+    },
     { text: (filter === 'all' ? '• ' : '') + '📋 همه', callback_data: `act:tab:all:1` },
-  ];
-  inline_keyboard.push(tabRow);
+  ]);
 
   return { text, keyboard: { inline_keyboard } };
 }
 
-// Legacy alias
-export async function getActiveActionsReport(userId) {
-  const rep = await getActionsPaginatedReport(userId, 1, 'active');
-  return rep.text;
-}
-
-// Debts and Receivables Management
 export async function toggleFinancialSettled(userId, financialId) {
   const existing = await db
     .select()
     .from(financials)
-    .where(and(eq(financials.userId, userId), eq(financials.id, financialId)))
+    .where(and(eq(financials.userId, userId), eq(financials.id, Number(financialId))))
     .get();
 
   if (!existing) return null;
@@ -892,17 +682,14 @@ export async function toggleFinancialSettled(userId, financialId) {
   await db
     .update(financials)
     .set({ status: nextStatus })
-    .where(eq(financials.id, financialId))
+    .where(eq(financials.id, existing.id))
     .run();
 
   return { ...existing, status: nextStatus };
 }
 
 export async function deleteFinancial(userId, financialId) {
-  await db
-    .delete(financials)
-    .where(and(eq(financials.userId, userId), eq(financials.id, financialId)))
-    .run();
+  return undoOrDeleteFinancial(userId, financialId);
 }
 
 export async function getDebtsPaginatedReport(userId, page = 1, filter = 'all') {
@@ -961,32 +748,36 @@ export async function getDebtsPaginatedReport(userId, page = 1, filter = 'all') 
   const pageRows = filtered.slice(offset, offset + PAGE_SIZE);
 
   let text =
-    `🤝 *مدیریت بدهی‌ها و طلب‌ها*\n\n` +
-    `🟢 *طلب‌های وصول‌نشده:* ${formatAmount(totalReceivable)} تومان\n` +
-    `🔴 *بدهی‌های پرداخت‌نشده:* ${formatAmount(totalDebt)} تومان\n` +
-    `📊 *تعداد:* ${toPersianDigits(pendingCount)} جاری | ${toPersianDigits(settledCount)} تسویه‌شده\n` +
-    `🏷 *نمایش:* ${filterTitle}\n` +
+    `🤝 <b>مدیریت بدهی‌ها و طلب‌ها</b>\n\n` +
+    `🟢 <b>طلب‌های وصول‌نشده:</b> ${formatAmount(totalReceivable)} تومان\n` +
+    `🔴 <b>بدهی‌های پرداخت‌نشده:</b> ${formatAmount(totalDebt)} تومان\n` +
+    `📊 <b>تعداد:</b> ${toPersianDigits(pendingCount)} جاری | ${toPersianDigits(settledCount)} تسویه‌شده\n` +
+    `🏷 <b>نمایش:</b> ${filterTitle}\n` +
     `──────────────────\n`;
 
   if (pageRows.length === 0) {
-    text += `\n_هیچ موردی در این دسته‌بندی یافت نشد._\n`;
+    text += `\n<i>هیچ موردی در این دسته‌بندی یافت نشد.</i>\n`;
   } else {
     pageRows.forEach((r, idx) => {
       const itemNum = toPersianDigits(offset + idx + 1);
       const isReceivable = r.type === 'receivable';
       const isSettled = r.status === 'completed' || r.status === 'cleared';
-      const typeIcon = isSettled ? '⚪' : (isReceivable ? '🟢' : '🔴');
+      const typeIcon = isSettled ? '⚪' : isReceivable ? '🟢' : '🔴';
       const typeLabel = isReceivable ? 'طلب از' : 'بدهی به';
+      const origNote =
+        r.originalAmount && r.originalAmount !== r.amount
+          ? ` <i>(از ${formatAmount(r.originalAmount)})</i>`
+          : '';
 
-      text += `\n${itemNum}. ${typeIcon} *${typeLabel} ${r.personName || 'شخص'}:*`;
-      text += `\n   💰 مبلغ: *${formatAmount(r.amount)} تومان*`;
-      text += `\n   📌 موضوع: ${r.title}`;
-      if (r.dueDate) text += `\n   📅 موعد: ${toPersianDigits(r.dueDate)}`;
-      text += `\n   وضعیت: _${isSettled ? 'تسویه‌شده' : 'در انتظار تسویه'}_\n`;
+      text += `\n${itemNum}. ${typeIcon} <b>${typeLabel} ${escapeHtml(r.personName || 'شخص')}:</b> <code>[#${r.id}]</code>`;
+      text += `\n   💰 مانده: <b>${formatAmount(r.amount)} تومان</b>${origNote}`;
+      text += `\n   📌 موضوع: ${escapeHtml(r.title)}`;
+      if (r.dueDate) text += `\n   📅 موعد: ${escapeHtml(toPersianDigits(r.dueDate))}`;
+      text += `\n   وضعیت: <i>${isSettled ? 'تسویه‌شده' : 'در انتظار تسویه'}</i>\n`;
     });
   }
 
-  text += `──────────────────\n📄 *صفحه ${toPersianDigits(page)} از ${toPersianDigits(totalPages)}* (مجموع: ${toPersianDigits(currentCount)} مورد)`;
+  text += `──────────────────\n📄 <b>صفحه ${toPersianDigits(page)} از ${toPersianDigits(totalPages)}</b> (مجموع: ${toPersianDigits(currentCount)} مورد)`;
 
   const inline_keyboard = [];
 
@@ -995,11 +786,20 @@ export async function getDebtsPaginatedReport(userId, page = 1, filter = 'all') 
       const isSettled = r.status === 'completed' || r.status === 'cleared';
       const btnRow = [];
       if (!isSettled) {
-        btnRow.push({ text: `✅ تسویه #${r.id}`, callback_data: `fin:done:${r.id}:${page}:${filter}` });
+        btnRow.push({
+          text: `✅ تسویه #${r.id}`,
+          callback_data: `fin:done:${r.id}:${page}:${filter}`,
+        });
       } else {
-        btnRow.push({ text: `↩️ بازگشت #${r.id}`, callback_data: `fin:done:${r.id}:${page}:${filter}` });
+        btnRow.push({
+          text: `↩️ بازگشت #${r.id}`,
+          callback_data: `fin:done:${r.id}:${page}:${filter}`,
+        });
       }
-      btnRow.push({ text: `🗑 حذف #${r.id}`, callback_data: `fin:del:${r.id}:${page}:${filter}` });
+      btnRow.push({
+        text: `🗑 حذف #${r.id}`,
+        callback_data: `fin:del:${r.id}:${page}:${filter}`,
+      });
       inline_keyboard.push(btnRow);
     }
   }
@@ -1009,31 +809,29 @@ export async function getDebtsPaginatedReport(userId, page = 1, filter = 'all') 
     if (page < totalPages) {
       navRow.push({ text: '◀️ بعدی', callback_data: `fin:page:${page + 1}:${filter}` });
     }
-    navRow.push({ text: `📄 ${toPersianDigits(page)} / ${toPersianDigits(totalPages)}`, callback_data: `fin:page:${page}:${filter}` });
+    navRow.push({
+      text: `📄 ${toPersianDigits(page)} / ${toPersianDigits(totalPages)}`,
+      callback_data: `fin:page:${page}:${filter}`,
+    });
     if (page > 1) {
       navRow.push({ text: 'قبلی ▶️', callback_data: `fin:page:${page - 1}:${filter}` });
     }
     inline_keyboard.push(navRow);
   }
 
-  const tabRow = [
-    { text: (filter === 'receivable' ? '• ' : '') + '🟢 طلب‌ها', callback_data: `fin:tab:receivable:1` },
+  inline_keyboard.push([
+    {
+      text: (filter === 'receivable' ? '• ' : '') + '🟢 طلب‌ها',
+      callback_data: `fin:tab:receivable:1`,
+    },
     { text: (filter === 'debt' ? '• ' : '') + '🔴 بدهی‌ها', callback_data: `fin:tab:debt:1` },
     { text: (filter === 'all' ? '• ' : '') + '⏳ جاری', callback_data: `fin:tab:all:1` },
     { text: (filter === 'settled' ? '• ' : '') + '⚪ تسویه', callback_data: `fin:tab:settled:1` },
-  ];
-  inline_keyboard.push(tabRow);
+  ]);
 
   return { text, keyboard: { inline_keyboard } };
 }
 
-// Legacy alias
-export async function getDebtsAndReceivablesReport(userId) {
-  const rep = await getDebtsPaginatedReport(userId, 1, 'all');
-  return rep.text;
-}
-
-// Financial Summary with Paginated Transactions
 export async function getFinancialSummaryPaginated(userId, page = 1) {
   const PAGE_SIZE = 4;
   page = Math.max(1, parseInt(page, 10) || 1);
@@ -1061,7 +859,9 @@ export async function getFinancialSummaryPaginated(userId, page = 1) {
   const balance = totalIncome - totalExpenses;
   const balanceSign = balance >= 0 ? '+' : '';
 
-  const transactions = allFinRows.filter((r) => r.type === 'income' || r.type === 'expense');
+  const transactions = allFinRows.filter(
+    (r) => r.type === 'income' || r.type === 'expense' || r.type === 'transfer'
+  );
   const currentCount = transactions.length;
   const totalPages = Math.max(1, Math.ceil(currentCount / PAGE_SIZE));
   if (page > totalPages) page = totalPages;
@@ -1069,43 +869,46 @@ export async function getFinancialSummaryPaginated(userId, page = 1) {
   const offset = (page - 1) * PAGE_SIZE;
   const pageTx = transactions.slice(offset, offset + PAGE_SIZE);
 
-  let text = `📊 *خلاصه وضعیت و تراز مالی*\n\n`;
+  let text = `📊 <b>خلاصه وضعیت و تراز مالی</b>\n\n`;
 
   if (bankRows && bankRows.length > 0) {
-    text += `🏦 *موجودی به تفکیک بانک‌ها:*\n`;
+    text += `🏦 <b>موجودی به تفکیک بانک‌ها:</b>\n`;
     bankRows.forEach((b) => {
-      text += `• بانک *${b.name}*: ${formatAmount(b.balance)} تومان\n`;
+      text += `• بانک <b>${escapeHtml(b.name)}</b>: ${formatAmount(b.balance)} تومان\n`;
     });
     text += `──────────────────\n`;
   }
 
   text +=
-    `💰 *مجموع ورودی‌ها / درآمد:* ${formatAmount(totalIncome)} تومان\n` +
-    `💸 *مجموع هزینه‌ها / خرج:* ${formatAmount(totalExpenses)} تومان\n` +
-    `💳 *مانده و تراز حساب:* ${balanceSign}${formatAmount(balance)} تومان\n` +
-    `🟢 *طلب‌های وصول‌نشده:* ${formatAmount(totalReceivables)} تومان\n` +
-    `🔴 *بدهی‌های پرداخت‌نشده:* ${formatAmount(totalDebts)} تومان\n` +
+    `💰 <b>مجموع ورودی‌ها / درآمد:</b> ${formatAmount(totalIncome)} تومان\n` +
+    `💸 <b>مجموع هزینه‌ها / خرج:</b> ${formatAmount(totalExpenses)} تومان\n` +
+    `💳 <b>مانده تراز (درآمد - هزینه):</b> ${balanceSign}${formatAmount(balance)} تومان\n` +
+    `🟢 <b>طلب‌های وصول‌نشده:</b> ${formatAmount(totalReceivables)} تومان\n` +
+    `🔴 <b>بدهی‌های پرداخت‌نشده:</b> ${formatAmount(totalDebts)} تومان\n` +
     `──────────────────\n` +
-    `🧾 *ریز تراکنش‌های مالی اخیر:*\n`;
+    `🧾 <b>ریز تراکنش‌های مالی اخیر:</b>\n`;
 
   if (pageTx.length === 0) {
-    text += `\n_هنوز تراکنش درآمد یا هزینه‌ای ثبت نشده است._\n`;
+    text += `\n<i>هنوز تراکنش درآمد یا هزینه‌ای ثبت نشده است.</i>\n`;
   } else {
     pageTx.forEach((tx, idx) => {
       const num = toPersianDigits(offset + idx + 1);
       const isIncome = tx.type === 'income';
-      const icon = isIncome ? '📥' : '📤';
-      const label = isIncome ? 'ورودی' : 'خروجی';
+      const isTransfer = tx.type === 'transfer';
+      const icon = isTransfer ? '🔄' : isIncome ? '📥' : '📤';
+      const label = isTransfer ? 'انتقال بین‌بانکی' : isIncome ? 'ورودی' : 'خروجی';
+      const sign = isTransfer ? '' : isIncome ? '+' : '-';
 
-      text += `\n${num}. ${icon} *${tx.title}* (${label})`;
-      text += `\n   مبلغ: ${isIncome ? '+' : '-'}${formatAmount(tx.amount)} تومان`;
-      if (tx.accountName) text += ` | بانک: ${tx.accountName}`;
-      if (tx.personName) text += ` | شخص: ${tx.personName}`;
+      text += `\n${num}. ${icon} <b>${escapeHtml(tx.title)}</b> (${label}) <code>[#${tx.id}]</code>`;
+      text += `\n   مبلغ: ${sign}${formatAmount(tx.amount)} تومان`;
+      if (tx.accountName) text += ` | بانک: ${escapeHtml(tx.accountName)}`;
+      if (tx.toAccountName) text += ` ⬅️ ${escapeHtml(tx.toAccountName)}`;
+      if (tx.personName) text += ` | شخص: ${escapeHtml(tx.personName)}`;
       text += '\n';
     });
   }
 
-  text += `──────────────────\n📄 *صفحه ${toPersianDigits(page)} از ${toPersianDigits(totalPages)}* (مجموع: ${toPersianDigits(currentCount)} تراکنش)`;
+  text += `──────────────────\n📄 <b>صفحه ${toPersianDigits(page)} از ${toPersianDigits(totalPages)}</b> (مجموع: ${toPersianDigits(currentCount)} تراکنش)`;
 
   const inline_keyboard = [];
   if (totalPages > 1) {
@@ -1113,7 +916,10 @@ export async function getFinancialSummaryPaginated(userId, page = 1) {
     if (page < totalPages) {
       navRow.push({ text: '◀️ تراکنش‌های قبلی', callback_data: `summary:page:${page + 1}` });
     }
-    navRow.push({ text: `📄 ${toPersianDigits(page)} / ${toPersianDigits(totalPages)}`, callback_data: `summary:page:${page}` });
+    navRow.push({
+      text: `📄 ${toPersianDigits(page)} / ${toPersianDigits(totalPages)}`,
+      callback_data: `summary:page:${page}`,
+    });
     if (page > 1) {
       navRow.push({ text: 'تراکنش‌های جدیدتر ▶️', callback_data: `summary:page:${page - 1}` });
     }
@@ -1123,19 +929,144 @@ export async function getFinancialSummaryPaginated(userId, page = 1) {
   return { text, keyboard: { inline_keyboard } };
 }
 
+/**
+ * Paginated Knowledge Graph (People & Notes) Report
+ */
+export async function getPeopleAndNotesPaginatedReport(userId, page = 1, tab = 'people') {
+  const PAGE_SIZE = 4;
+  page = Math.max(1, parseInt(page, 10) || 1);
+
+  const [allEnts, allNotes] = await Promise.all([
+    db.select().from(entities).where(eq(entities.userId, userId)).orderBy(desc(entities.lastInteractedAt)).all(),
+    db.select().from(archiveNotes).where(eq(archiveNotes.userId, userId)).orderBy(desc(archiveNotes.id)).all(),
+  ]);
+
+  const activeNotes = (allNotes || []).filter((n) => n.status !== 'superseded');
+
+  if (tab === 'notes') {
+    const totalCount = activeNotes.length;
+    const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+    if (page > totalPages) page = totalPages;
+    const offset = (page - 1) * PAGE_SIZE;
+    const pageRows = activeNotes.slice(offset, offset + PAGE_SIZE);
+
+    let text =
+      `🗂 <b>بایگانی هوشمند یادداشت‌ها و مکان اشیاء</b>\n\n` +
+      `📊 <b>تعداد یادداشت‌های فعال:</b> ${toPersianDigits(totalCount)} مورد\n` +
+      `──────────────────\n`;
+
+    if (pageRows.length === 0) {
+      text += `\n<i>هنوز یادداشتی ثبت نشده است.</i>\n`;
+    } else {
+      pageRows.forEach((n, idx) => {
+        const num = toPersianDigits(offset + idx + 1);
+        text += `\n${num}. 📝 <b>${escapeHtml(n.title)}</b> <code>[#${n.id}]</code>`;
+        if (n.topicKey) text += ` <i>(${escapeHtml(n.topicKey)})</i>`;
+        text += `\n   ${escapeHtml(n.content)}\n`;
+      });
+    }
+
+    text += `──────────────────\n📄 <b>صفحه ${toPersianDigits(page)} از ${toPersianDigits(totalPages)}</b>`;
+
+    const inline_keyboard = [];
+    for (const n of pageRows) {
+      inline_keyboard.push([
+        { text: `🗑 حذف یادداشت #${n.id}`, callback_data: `kn:delnote:${n.id}:${page}` },
+      ]);
+    }
+
+    if (totalPages > 1) {
+      const navRow = [];
+      if (page < totalPages) navRow.push({ text: '◀️ بعدی', callback_data: `kn:page:notes:${page + 1}` });
+      navRow.push({ text: `📄 ${toPersianDigits(page)}/${toPersianDigits(totalPages)}`, callback_data: `kn:page:notes:${page}` });
+      if (page > 1) navRow.push({ text: 'قبلی ▶️', callback_data: `kn:page:notes:${page - 1}` });
+      inline_keyboard.push(navRow);
+    }
+
+    inline_keyboard.push([
+      { text: '👥 پرونده اشخاص', callback_data: 'kn:tab:people:1' },
+      { text: '• 🗂 یادداشت‌های فعال', callback_data: 'kn:tab:notes:1' },
+    ]);
+
+    return { text, keyboard: { inline_keyboard } };
+  }
+
+  // Default: People & Entities tab
+  let relRows = [];
+  try {
+    relRows = await db
+      .select()
+      .from(relations)
+      .where(and(eq(relations.userId, userId), eq(relations.status, 'active')))
+      .all();
+  } catch {
+    // ignore
+  }
+
+  const totalCount = (allEnts || []).length;
+  const totalPages = Math.max(1, Math.ceil(totalCount / PAGE_SIZE));
+  if (page > totalPages) page = totalPages;
+  const offset = (page - 1) * PAGE_SIZE;
+  const pageRows = (allEnts || []).slice(offset, offset + PAGE_SIZE);
+
+  let text =
+    `👥 <b>پرونده اشخاص، شرکت‌ها و گراف روابط</b>\n\n` +
+    `📊 <b>اشخاص ثبت‌شده:</b> ${toPersianDigits(totalCount)} نفر | <b>یادداشت‌ها:</b> ${toPersianDigits(activeNotes.length)}\n` +
+    `──────────────────\n`;
+
+  if (pageRows.length === 0) {
+    text += `\n<i>هنوز شخص یا شرکتی در حافظه ثبت نشده است.</i>\n`;
+  } else {
+    pageRows.forEach((e, idx) => {
+      const num = toPersianDigits(offset + idx + 1);
+      text += `\n${num}. 👤 <b>${escapeHtml(e.name)}</b> <code>[#${e.id}]</code>`;
+      if (e.role) text += `\n   🏷 نسبت/نقش: <b>${escapeHtml(e.role)}</b>`;
+      if (e.traits) text += `\n   ✨ ویژگی‌ها: ${escapeHtml(e.traits)}`;
+      const eRels = (relRows || []).filter(
+        (r) => r.sourceEntityId === e.id || r.targetEntityId === e.id
+      );
+      if (eRels.length > 0) {
+        text += `\n   🔗 روابط: ${escapeHtml(eRels.map((r) => `${r.sourceName} (${r.relation}) ${r.targetName}`).join(' ، '))}`;
+      }
+      text += '\n';
+    });
+  }
+
+  text += `──────────────────\n📄 <b>صفحه ${toPersianDigits(page)} از ${toPersianDigits(totalPages)}</b>`;
+
+  const inline_keyboard = [];
+  if (totalPages > 1) {
+    const navRow = [];
+    if (page < totalPages) navRow.push({ text: '◀️ بعدی', callback_data: `kn:page:people:${page + 1}` });
+    navRow.push({ text: `📄 ${toPersianDigits(page)}/${toPersianDigits(totalPages)}`, callback_data: `kn:page:people:${page}` });
+    if (page > 1) navRow.push({ text: 'قبلی ▶️', callback_data: `kn:page:people:${page - 1}` });
+    inline_keyboard.push(navRow);
+  }
+
+  inline_keyboard.push([
+    { text: '• 👥 پرونده اشخاص', callback_data: 'kn:tab:people:1' },
+    { text: '🗂 یادداشت‌های فعال', callback_data: 'kn:tab:notes:1' },
+  ]);
+
+  return { text, keyboard: { inline_keyboard } };
+}
+
 // ==========================================
-// 9. Token Usage & Model Metrics (مانند هرمس)
+// 6. Token Usage & Backup Export/Import
 // ==========================================
 
 export async function recordTokenUsage(userId, model, promptTokens, completionTokens, totalTokens) {
   if (!totalTokens) return;
-  await db.insert(tokenUsage).values({
-    userId,
-    model: model || 'unknown',
-    promptTokens: promptTokens || 0,
-    completionTokens: completionTokens || 0,
-    totalTokens: totalTokens || 0,
-  }).run();
+  await db
+    .insert(tokenUsage)
+    .values({
+      userId,
+      model: model || 'unknown',
+      promptTokens: promptTokens || 0,
+      completionTokens: completionTokens || 0,
+      totalTokens: totalTokens || 0,
+    })
+    .run();
 }
 
 export async function getTokenUsageReport(userId) {
@@ -1143,16 +1074,17 @@ export async function getTokenUsageReport(userId) {
   const currentProviderRow = await db.select().from(settings).where(eq(settings.key, 'ai_provider')).get();
   const currentGeminiModelRow = await db.select().from(settings).where(eq(settings.key, 'gemini_model')).get();
   const currentOpenRouterModelRow = await db.select().from(settings).where(eq(settings.key, 'openrouter_model')).get();
-  
+
   const activeProvider = currentProviderRow?.value || 'gemini';
-  const activeModel = activeProvider === 'openrouter'
-    ? (currentOpenRouterModelRow?.value || 'deepseek/deepseek-chat')
-    : (currentGeminiModelRow?.value || 'gemini-3-flash-preview');
+  const activeModel =
+    activeProvider === 'openrouter'
+      ? currentOpenRouterModelRow?.value || 'deepseek/deepseek-chat'
+      : currentGeminiModelRow?.value || 'gemini-3-flash-preview';
 
   let totalPrompt = 0;
   let totalComp = 0;
   let total = 0;
-  let requestsCount = (rows || []).length;
+  const requestsCount = (rows || []).length;
 
   for (const r of rows) {
     totalPrompt += r.promptTokens;
@@ -1160,42 +1092,571 @@ export async function getTokenUsageReport(userId) {
     total += r.totalTokens;
   }
 
-  // Cost estimate: ~$0.10/1M input, ~$0.40/1M output
-  const estimatedUsd = (totalPrompt * 0.0000001) + (totalComp * 0.0000004);
-  const estimatedTomans = Math.round(estimatedUsd * 160000); // approx exchange rate
-
+  const estimatedUsd = totalPrompt * 0.0000001 + totalComp * 0.0000004;
+  const estimatedTomans = Math.round(estimatedUsd * 160000);
   const providerTitle = activeProvider === 'openrouter' ? '🌐 OpenRouter' : '✨ Google Gemini';
 
   const text =
-    `⚡ *وضعیت مصرف توکن و مدل هوش مصنوعی:*\n\n` +
-    `🏢 *ارائه‌دهنده فعال:* ${providerTitle}\n` +
-    `🤖 *مدل فعال کنونی:* \`${activeModel}\`\n` +
-    `📨 *تعداد پیام‌های پردازش‌شده:* ${toPersianDigits(requestsCount)}\n` +
-    `📥 *توکن‌های ورودی (پرامپت):* ${formatAmount(totalPrompt)}\n` +
-    `📤 *توکن‌های خروجی (پاسخ):* ${formatAmount(totalComp)}\n` +
-    `📊 *مجموع کل توکن‌ها:* ${formatAmount(total)}\n` +
-    `💵 *هزینه تخمینی:* \$${estimatedUsd.toFixed(5)} (~ ${formatAmount(estimatedTomans)} تومان)\n\n` +
-    `_برای تغییر سریع مدل روی دکمه‌های زیر کلیک کنید:_`;
+    `⚡ <b>وضعیت مصرف توکن و مدل هوش مصنوعی:</b>\n\n` +
+    `🏢 <b>ارائه‌دهنده فعال:</b> ${providerTitle}\n` +
+    `🤖 <b>مدل فعال کنونی:</b> <code>${escapeHtml(activeModel)}</code>\n` +
+    `📨 <b>تعداد پیام‌های پردازش‌شده:</b> ${toPersianDigits(requestsCount)}\n` +
+    `📥 <b>توکن‌های ورودی (پرامپت):</b> ${formatAmount(totalPrompt)}\n` +
+    `📤 <b>توکن‌های خروجی (پاسخ):</b> ${formatAmount(totalComp)}\n` +
+    `📊 <b>مجموع کل توکن‌ها:</b> ${formatAmount(total)}\n` +
+    `💵 <b>هزینه تخمینی:</b> $${estimatedUsd.toFixed(5)} (~ ${formatAmount(estimatedTomans)} تومان)\n\n` +
+    `<i>برای تغییر سریع مدل روی دکمه‌های زیر کلیک کنید:</i>`;
 
   const keyboard = {
     inline_keyboard: [
       [
-        { text: (activeModel === 'gemini-3-flash-preview' ? '✅ ' : '') + '🚀 Gemini 3 Flash (هوشمند و دقیق)', callback_data: 'model:gemini-3-flash-preview' },
+        {
+          text:
+            (activeModel === 'gemini-3-flash-preview' ? '✅ ' : '') +
+            '🚀 Gemini 3 Flash (هوشمند و دقیق)',
+          callback_data: 'model:gemini-3-flash-preview',
+        },
       ],
       [
-        { text: (activeModel === 'gemini-3.5-flash-lite' ? '✅ ' : '') + '⚡ Gemini 3.5 Flash Lite (سریع)', callback_data: 'model:gemini-3.5-flash-lite' },
+        {
+          text:
+            (activeModel === 'gemini-3.5-flash-lite' ? '✅ ' : '') +
+            '⚡ Gemini 3.5 Flash Lite (فوق‌سریع و کم‌مصرف)',
+          callback_data: 'model:gemini-3.5-flash-lite',
+        },
       ],
       [
-        { text: (activeModel === 'deepseek/deepseek-chat' ? '✅ ' : '') + '🇨🇳 DeepSeek V3 (OpenRouter)', callback_data: 'model:openrouter:deepseek/deepseek-chat' },
+        {
+          text:
+            (activeModel === 'deepseek/deepseek-chat' ? '✅ ' : '') +
+            '🇨🇳 DeepSeek V3 (OpenRouter)',
+          callback_data: 'model:openrouter:deepseek/deepseek-chat',
+        },
       ],
       [
-        { text: (activeModel === 'meta-llama/llama-3.3-70b-instruct' ? '✅ ' : '') + '🦙 Llama 3.3 70B (OpenRouter)', callback_data: 'model:openrouter:meta-llama/llama-3.3-70b-instruct' },
+        {
+          text:
+            (activeModel === 'meta-llama/llama-3.3-70b-instruct' ? '✅ ' : '') +
+            '🦙 Llama 3.3 70B (OpenRouter)',
+          callback_data: 'model:openrouter:meta-llama/llama-3.3-70b-instruct',
+        },
       ],
       [
-        { text: (activeModel === 'anthropic/claude-3.5-sonnet' ? '✅ ' : '') + '🎭 Claude 3.5 Sonnet (OpenRouter)', callback_data: 'model:openrouter:anthropic/claude-3.5-sonnet' },
+        {
+          text:
+            (activeModel === 'anthropic/claude-3.5-sonnet' ? '✅ ' : '') +
+            '🎭 Claude 3.5 Sonnet (OpenRouter)',
+          callback_data: 'model:openrouter:anthropic/claude-3.5-sonnet',
+        },
       ],
     ],
   };
 
   return { text, keyboard };
 }
+
+/**
+ * Exports all user drawers into a clean JSON backup object
+ */
+export async function exportUserBackupJson(userId) {
+  const [ents, projs, accs, fins, acts, notes, prof] = await Promise.all([
+    db.select().from(entities).where(eq(entities.userId, userId)).all(),
+    db.select().from(projects).where(eq(projects.userId, userId)).all(),
+    db.select().from(accounts).where(eq(accounts.userId, userId)).all(),
+    db.select().from(financials).where(eq(financials.userId, userId)).all(),
+    db.select().from(actions).where(eq(actions.userId, userId)).all(),
+    db.select().from(archiveNotes).where(eq(archiveNotes.userId, userId)).all(),
+    db.select().from(userProfile).where(eq(userProfile.userId, userId)).all(),
+  ]);
+
+  let rels = [];
+  try {
+    rels = await db.select().from(relations).where(eq(relations.userId, userId)).all();
+  } catch {
+    // optional
+  }
+
+  return {
+    version: '2.0.0',
+    exportedAt: new Date().toISOString(),
+    userId,
+    data: {
+      entities: ents || [],
+      relations: rels || [],
+      projects: projs || [],
+      accounts: accs || [],
+      financials: fins || [],
+      actions: acts || [],
+      archiveNotes: notes || [],
+      userProfile: prof || [],
+    },
+  };
+}
+
+/**
+ * Bulletproof, Zero-Error, Idempotent Backup Restore Engine.
+ * - Pre-validates JSON structure before touching the database.
+ * - Sanitizes all types, strings, numbers, and timestamps.
+ * - Remaps old Entity/Project IDs to actual database IDs.
+ * - Strictly deduplicates records so importing the same backup multiple times NEVER duplicates data or corrupts balances.
+ */
+export async function importUserBackupJson(userId, rawBackupInput) {
+  if (!userId) throw new Error('شناسه کاربر برای بازیابی بکاپ نامعتبر است.');
+
+  let parsed = rawBackupInput;
+  if (typeof rawBackupInput === 'string') {
+    try {
+      parsed = JSON.parse(rawBackupInput.trim());
+    } catch {
+      throw new Error('فایل ارسالی یک JSON معتبر نیست.');
+    }
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('ساختار فایل بکاپ نامعتبر است.');
+  }
+
+  // Support both { data: { ... } } format and direct overview dump format
+  const payload = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+
+  const hasValidArrays =
+    Array.isArray(payload.accounts) ||
+    Array.isArray(payload.financials) ||
+    Array.isArray(payload.actions) ||
+    Array.isArray(payload.entities) ||
+    Array.isArray(payload.archiveNotes) ||
+    Array.isArray(payload.notes) ||
+    Array.isArray(payload.userProfile) ||
+    Array.isArray(payload.profile);
+
+  if (!hasValidArrays) {
+    throw new Error('هیچ جدول معتبری در فایل بکاپ یافت نشد.');
+  }
+
+  const safeStr = (val, fallback = '') =>
+    val !== null && val !== undefined && String(val).trim() ? String(val).trim() : fallback;
+  const safeNum = (val, fallback = 0) => {
+    const n = Number(val);
+    return isFinite(n) ? n : fallback;
+  };
+
+  // Load current state for strict deduplication (clone arrays to avoid reference mutation)
+  const [rawFins, rawActs, rawNotes, rawProf] = await Promise.all([
+    db.select().from(financials).where(eq(financials.userId, userId)).all(),
+    db.select().from(actions).where(eq(actions.userId, userId)).all(),
+    db.select().from(archiveNotes).where(eq(archiveNotes.userId, userId)).all(),
+    db.select().from(userProfile).where(eq(userProfile.userId, userId)).all(),
+  ]);
+  const existingFins = [...(rawFins || [])];
+  const existingActs = [...(rawActs || [])];
+  const existingNotes = [...(rawNotes || [])];
+  const existingProf = [...(rawProf || [])];
+
+  const counts = {
+    accounts: 0,
+    entities: 0,
+    relations: 0,
+    projects: 0,
+    financials: 0,
+    actions: 0,
+    notes: 0,
+    userProfile: 0,
+    skippedDuplicates: 0,
+  };
+
+  const entityIdMap = new Map();
+  const projectIdMap = new Map();
+
+  // 1. Restore Accounts (Idempotent upsert by normalized bank name)
+  if (Array.isArray(payload.accounts)) {
+    for (const acc of payload.accounts) {
+      if (!acc || !acc.name) continue;
+      const saved = await updateOrSetAccount(userId, safeStr(acc.name), safeNum(acc.balance, 0), 0);
+      if (saved) counts.accounts++;
+    }
+  }
+
+  // 2. Restore Entities (Idempotent upsert + ID mapping)
+  if (Array.isArray(payload.entities)) {
+    for (const ent of payload.entities) {
+      if (!ent || !ent.name) continue;
+      const saved = await findOrCreateEntity(
+        userId,
+        safeStr(ent.name),
+        safeStr(ent.role, null),
+        safeStr(ent.traits, null),
+        safeStr(ent.aliases, null),
+        safeStr(ent.type, 'person')
+      );
+      if (saved) {
+        if (ent.id) entityIdMap.set(Number(ent.id), saved.id);
+        counts.entities++;
+      }
+    }
+  }
+
+  // 3. Restore Knowledge Graph Relations (Idempotent edge linking)
+  if (Array.isArray(payload.relations)) {
+    for (const rel of payload.relations) {
+      if (!rel || !rel.sourceName || !rel.relation) continue;
+      if (rel.status === 'superseded') continue;
+      const saved = await linkEntityRelation(
+        userId,
+        safeStr(rel.sourceName),
+        safeStr(rel.targetName, 'من'),
+        safeStr(rel.relation),
+        safeStr(rel.notes, null)
+      );
+      if (saved) counts.relations++;
+    }
+  }
+
+  // 4. Restore Projects (Idempotent upsert + ID mapping)
+  if (Array.isArray(payload.projects)) {
+    for (const proj of payload.projects) {
+      if (!proj || !proj.name) continue;
+      const mappedEntId = proj.entityId ? entityIdMap.get(Number(proj.entityId)) || null : null;
+      const saved = await findOrCreateProject(
+        userId,
+        safeStr(proj.name),
+        mappedEntId,
+        safeStr(proj.description, null)
+      );
+      if (saved) {
+        if (proj.id) projectIdMap.set(Number(proj.id), saved.id);
+        counts.projects++;
+      }
+    }
+  }
+
+  // 5. Restore Financials (Strictly deduplicated — does NOT re-trigger bank balance delta since accounts were restored in step 1!)
+  if (Array.isArray(payload.financials)) {
+    for (const fin of payload.financials) {
+      if (!fin || !fin.title) continue;
+      const amt = Math.abs(safeNum(fin.amount, 0));
+      if (amt <= 0) continue;
+
+      const fType = safeStr(fin.type, 'expense');
+      const fTitle = safeStr(fin.title, 'تراکنش مالی');
+      const fAcc = normalizeAccountName(fin.accountName);
+      const fToAcc = normalizeAccountName(fin.toAccountName);
+      const fPerson = safeStr(fin.personName, null);
+      const fStatus = safeStr(fin.status, 'completed');
+
+      const isDup = (existingFins || []).some(
+        (ex) =>
+          ex.type === fType &&
+          Math.abs(Number(ex.amount) - amt) < 1 &&
+          normalizePersianText(ex.title) === normalizePersianText(fTitle) &&
+          (ex.accountName || null) === (fAcc || null) &&
+          (ex.personName || null) === (fPerson || null)
+      );
+
+      if (isDup) {
+        counts.skippedDuplicates++;
+        continue;
+      }
+
+      const mappedEntId = fin.entityId ? entityIdMap.get(Number(fin.entityId)) || null : null;
+      const mappedProjId = fin.projectId ? projectIdMap.get(Number(fin.projectId)) || null : null;
+
+      const [inserted] = await db
+        .insert(financials)
+        .values({
+          userId,
+          chatId: userId,
+          type: fType,
+          title: fTitle,
+          amount: amt,
+          originalAmount: safeNum(fin.originalAmount, amt),
+          accountName: fAcc || null,
+          toAccountName: fToAcc || null,
+          entityId: mappedEntId,
+          projectId: mappedProjId,
+          personName: fPerson,
+          status: fStatus,
+          dueDate: safeStr(fin.dueDate, null),
+          photoFileId: safeStr(fin.photoFileId, null),
+          notes: safeStr(fin.notes, null),
+        })
+        .returning()
+        .run();
+
+      if (inserted) {
+        existingFins.push(inserted);
+        counts.financials++;
+      }
+    }
+  }
+
+  // 6. Restore Actions / Reminders (Deduplicated)
+  if (Array.isArray(payload.actions)) {
+    for (const act of payload.actions) {
+      if (!act || !act.title) continue;
+      const aTitle = safeStr(act.title);
+      const aDueTs = act.dueTimestamp ? safeNum(act.dueTimestamp, null) : null;
+
+      const isDup = (existingActs || []).some(
+        (ex) =>
+          normalizePersianText(ex.title) === normalizePersianText(aTitle) &&
+          Math.abs((ex.dueTimestamp || 0) - (aDueTs || 0)) < 60
+      );
+
+      if (isDup) {
+        counts.skippedDuplicates++;
+        continue;
+      }
+
+      const mappedEntId = act.entityId ? entityIdMap.get(Number(act.entityId)) || null : null;
+      const mappedProjId = act.projectId ? projectIdMap.get(Number(act.projectId)) || null : null;
+
+      const [inserted] = await db
+        .insert(actions)
+        .values({
+          userId,
+          chatId: userId,
+          title: aTitle,
+          type: safeStr(act.type, 'reminder'),
+          dueAt: safeStr(act.dueAt, 'نامشخص'),
+          dueTimestamp: aDueTs,
+          recurrence: safeStr(act.recurrence, null),
+          entityId: mappedEntId,
+          projectId: mappedProjId,
+          isNotified: safeNum(act.isNotified, 0) ? 1 : 0,
+          isCompleted: safeNum(act.isCompleted, 0) ? 1 : 0,
+          notes: safeStr(act.notes, null),
+        })
+        .returning()
+        .run();
+
+      if (inserted) {
+        existingActs.push(inserted);
+        counts.actions++;
+      }
+    }
+  }
+
+  // 7. Restore Archive Notes (Deduplicated & Topic-Key Aware)
+  const rawNotesList = Array.isArray(payload.archiveNotes)
+    ? payload.archiveNotes
+    : Array.isArray(payload.notes)
+    ? payload.notes
+    : [];
+
+  for (const n of rawNotesList) {
+    if (!n || (!n.title && !n.content)) continue;
+    if (n.status === 'superseded') continue;
+
+    const nTitle = safeStr(n.title, safeStr(n.content).slice(0, 30));
+    const nContent = safeStr(n.content, nTitle);
+
+    const isDup = (existingNotes || []).some(
+      (ex) =>
+        ex.status !== 'superseded' &&
+        normalizePersianText(ex.title) === normalizePersianText(nTitle) &&
+        normalizePersianText(ex.content) === normalizePersianText(nContent)
+    );
+
+    if (isDup) {
+      counts.skippedDuplicates++;
+      continue;
+    }
+
+    const mappedEntId = n.entityId ? entityIdMap.get(Number(n.entityId)) || null : null;
+    const mappedProjId = n.projectId ? projectIdMap.get(Number(n.projectId)) || null : null;
+
+    const saved = await upsertSmartNote(userId, {
+      topicKey: safeStr(n.topicKey, null),
+      keywords: safeStr(n.keywords, null),
+      title: nTitle,
+      content: nContent,
+      entityId: mappedEntId,
+      projectId: mappedProjId,
+      category: safeStr(n.category, 'general'),
+      photoFileId: safeStr(n.photoFileId, null),
+    });
+
+    if (saved) {
+      existingNotes.push(saved);
+      counts.notes++;
+    }
+  }
+
+  // 8. Restore User Profile Facts (Deduplicated)
+  const rawProfileList = Array.isArray(payload.userProfile)
+    ? payload.userProfile
+    : Array.isArray(payload.profile)
+    ? payload.profile
+    : [];
+
+  for (const pf of rawProfileList) {
+    if (!pf || !pf.fact) continue;
+    if (pf.status === 'superseded') continue;
+    const cleanFact = safeStr(pf.fact);
+
+    const isDup = (existingProf || []).some(
+      (ex) =>
+        ex.status !== 'superseded' &&
+        normalizePersianText(ex.fact) === normalizePersianText(cleanFact)
+    );
+
+    if (isDup) {
+      counts.skippedDuplicates++;
+      continue;
+    }
+
+    const saved = await upsertSmartUserFact(
+      userId,
+      cleanFact,
+      safeStr(pf.category, 'general'),
+      safeStr(pf.topicKey, null)
+    );
+    if (saved) {
+      existingProf.push(saved);
+      counts.userProfile++;
+    }
+  }
+
+  // Run Jev Memory Consolidation after restore to ensure summaries are 100% consistent
+  await consolidateJevMemory(userId);
+
+  return {
+    ok: true,
+    counts,
+  };
+}
+
+/**
+ * Jev-Mem Deterministic Memory Consolidator:
+ * - Synthesizes entity dossiers (`summary`) from active graph relations and open debts/receivables.
+ * - Supersedes older duplicate topicKey notes so only the newest active truth remains active.
+ */
+export async function consolidateJevMemory(userId) {
+  try {
+    const [allEnts, allRels, allFins, allNotes] = await Promise.all([
+      db.select().from(entities).where(eq(entities.userId, userId)).all(),
+      db.select().from(relations).where(and(eq(relations.userId, userId), eq(relations.status, 'active'))).all(),
+      db.select().from(financials).where(and(eq(financials.userId, userId), eq(financials.status, 'pending'))).all(),
+      db.select().from(archiveNotes).where(eq(archiveNotes.userId, userId)).orderBy(desc(archiveNotes.id)).all(),
+    ]);
+
+    // 1. Deduplicate active notes sharing the exact same topicKey (keep newest active, mark older superseded)
+    const seenTopics = new Map();
+    for (const note of allNotes || []) {
+      if (note.status === 'superseded' || !note.topicKey) continue;
+      const normKey = normalizeTopicKey(note.topicKey);
+      if (!normKey) continue;
+      if (seenTopics.has(normKey)) {
+        const newestId = seenTopics.get(normKey);
+        if (note.id !== newestId) {
+          await db
+            .update(archiveNotes)
+            .set({ status: 'superseded', supersededBy: newestId })
+            .where(eq(archiveNotes.id, note.id))
+            .run();
+        }
+      } else {
+        seenTopics.set(normKey, note.id);
+      }
+    }
+
+    // 2. Synthesize rich entity summaries from relations + open financials
+    for (const ent of allEnts || []) {
+      const parts = [];
+      if (ent.role) parts.push(`نقش: ${ent.role}`);
+
+      const rels = (allRels || []).filter(
+        (r) => r.sourceEntityId === ent.id || r.targetEntityId === ent.id
+      );
+      if (rels.length > 0) {
+        parts.push(
+          `روابط: ${rels.map((r) => `${r.sourceName} (${r.relation}) ${r.targetName}`).join('، ')}`
+        );
+      }
+
+      const openFins = (allFins || []).filter(
+        (f) =>
+          f.entityId === ent.id ||
+          (f.personName &&
+            normalizePersianText(f.personName) === normalizePersianText(ent.name))
+      );
+      let recSum = 0;
+      let debtSum = 0;
+      for (const f of openFins) {
+        if (f.type === 'receivable') recSum += f.amount;
+        if (f.type === 'debt') debtSum += f.amount;
+      }
+      if (recSum > 0) parts.push(`طلب باز از او: ${formatAmount(recSum)} تومان`);
+      if (debtSum > 0) parts.push(`بدهی باز به او: ${formatAmount(debtSum)} تومان`);
+
+      const newSummary = parts.join(' | ') || null;
+      if (newSummary && newSummary !== ent.summary) {
+        await db
+          .update(entities)
+          .set({ summary: newSummary })
+          .where(eq(entities.id, ent.id))
+          .run();
+      }
+    }
+  } catch (err) {
+    console.warn('Jev memory consolidation warning:', err.message);
+  }
+}
+
+/**
+ * Generates a Smart Morning / Daily Briefing Report (Zero AI Tokens, 100% Deterministic)
+ */
+export async function generateDailyBriefing(userId, city = 'تهران') {
+  await consolidateJevMemory(userId);
+  const dateCtx = getCurrentContext();
+
+  const [bankRows, activeActions, pendingFins, weatherText] = await Promise.all([
+    db.select().from(accounts).where(eq(accounts.userId, userId)).all(),
+    db
+      .select()
+      .from(actions)
+      .where(and(eq(actions.userId, userId), eq(actions.isCompleted, 0)))
+      .orderBy(actions.dueTimestamp)
+      .limit(8)
+      .all(),
+    db
+      .select()
+      .from(financials)
+      .where(and(eq(financials.userId, userId), eq(financials.status, 'pending')))
+      .all(),
+    getWeather(city),
+  ]);
+
+  const totalBankBalance = (bankRows || []).reduce((acc, b) => acc + (Number(b.balance) || 0), 0);
+  let totalRec = 0;
+  let totalDebt = 0;
+  for (const f of pendingFins || []) {
+    if (f.type === 'receivable') totalRec += f.amount;
+    if (f.type === 'debt') totalDebt += f.amount;
+  }
+
+  let text =
+    `☀️ <b>بریفینگ و خلاصه روزانه مغز دوم</b>\n` +
+    `📅 <b>امروز:</b> ${dateCtx.persianFull} (ساعت ${dateCtx.tehranTime})\n` +
+    `──────────────────\n\n` +
+    `🌤 ${weatherText}\n` +
+    `──────────────────\n\n` +
+    `⏰ <b>برنامه‌ها و کارهای باز شما (${toPersianDigits((activeActions || []).length)} مورد):</b>\n`;
+
+  if (!activeActions || activeActions.length === 0) {
+    text += `• <i>هیچ کار یا یادآور فوری در صف نداری. روز آرومی داشته باشی!</i>\n`;
+  } else {
+    activeActions.forEach((a, idx) => {
+      text += `${toPersianDigits(idx + 1)}. 📌 <b>${escapeHtml(a.title)}</b> — <i>${escapeHtml(toPersianDigits(a.dueAt || 'به زودی'))}</i>\n`;
+    });
+  }
+
+  text +=
+    `\n──────────────────\n` +
+    `🏦 <b>مجموع نقدینگی بانک‌ها:</b> ${formatAmount(totalBankBalance)} تومان\n` +
+    `🟢 <b>طلب‌های وصول‌نشده:</b> ${formatAmount(totalRec)} تومان\n` +
+    `🔴 <b>بدهی‌های پرداخت‌نشده:</b> ${formatAmount(totalDebt)} تومان`;
+
+  return text;
+}
+

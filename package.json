@@ -1,12 +1,14 @@
 {
   "name": "second-brain-bot",
-  "version": "1.0.0",
-  "description": "Personal AI Companion & Intelligent Second Brain Telegram Bot",
+  "version": "2.0.0",
+  "description": "Personal AI Companion, Self-Organizing Knowledge Graph & Intelligent Second Brain Telegram Mini App Bot",
   "private": true,
   "type": "module",
   "scripts": {
-    "deploy": "tgcloud push",
-    "push": "tgcloud push",
+    "build": "node scripts/build-webapp.js",
+    "test": "node --test tests/*.test.js",
+    "deploy": "npm run build && tgcloud push",
+    "push": "npm run build && tgcloud push",
     "migrate": "tgcloud migrate",
     "status": "tgcloud status",
     "run": "tgcloud run"

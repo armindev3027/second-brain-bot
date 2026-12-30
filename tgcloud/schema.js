@@ -1,4 +1,33 @@
-import { table, integer, text, real, index, sql } from 'sdk/db';
+import { table, integer, text, real, index, uniqueIndex, sql } from 'sdk/db';
+
+/**
+ * 0. Processed Updates: Prevents duplicate webhook execution (Idempotency)
+ */
+export const processedUpdates = table(
+  'processed_updates',
+  {
+    updateId: integer('update_id').primaryKey(),
+    userId: integer('user_id'),
+    createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
+  }
+);
+
+/**
+ * 0.1 User Settings: Per-user preferences (city, morning briefing, model preferences)
+ */
+export const userSettings = table(
+  'user_settings',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    userId: integer('user_id').notNull(),
+    key: text('key').notNull(),
+    value: text('value').notNull(),
+    updatedAt: integer('updated_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
+  },
+  (t) => ({
+    userKeyUq: uniqueIndex('uidx_user_settings_key').on(t.userId, t.key),
+  })
+);
 
 /**
  * 1. Entities: People, Companies, Organizations (شناسنامه اشخاص و شرکت‌ها)
@@ -10,8 +39,8 @@ export const entities = table(
     userId: integer('user_id').notNull(),
     name: text('name').notNull(),
     aliases: text('aliases'), // "رضایی, اقای رضایی"
-    type: text('type').default('person'), // person, company, org
-    role: text('role'), // مدیر, همکار, دوست, کارفرما
+    type: text('type').default('person'), // person, company, org, place
+    role: text('role'), // مدیر, همکار, دوست, کارفرما, دخترخاله
     traits: text('traits'), // خصوصیات و نکات رفتاری
     summary: text('summary'), // خلاصه سوابق
     lastInteractedAt: integer('last_interacted_at', { mode: 'timestamp' }),
@@ -20,6 +49,29 @@ export const entities = table(
   (t) => ({
     userEntityIdx: index('idx_entities_user').on(t.userId),
     userNameIdx: index('idx_entities_name').on(t.userId, t.name),
+  })
+);
+
+/**
+ * 1.1 Relations: Knowledge Graph edges between Entities / Projects (گراف روابط اشخاص و پروژه‌ها)
+ */
+export const relations = table(
+  'relations',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    userId: integer('user_id').notNull(),
+    sourceEntityId: integer('source_entity_id').notNull(),
+    targetEntityId: integer('target_entity_id'),
+    sourceName: text('source_name').notNull(),
+    targetName: text('target_name').notNull(),
+    relation: text('relation').notNull(), // برادر, همکار در, مدیرعامل, شریک
+    status: text('status').default('active'), // active, superseded
+    notes: text('notes'),
+    createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
+  },
+  (t) => ({
+    userRelSrcIdx: index('idx_relations_src').on(t.userId, t.sourceEntityId, t.status),
+    userRelTgtIdx: index('idx_relations_tgt').on(t.userId, t.targetEntityId, t.status),
   })
 );
 
@@ -64,7 +116,7 @@ export const accounts = table(
 );
 
 /**
- * 4. Financials: Expenses, Incomes, Debts, Receivables (حساب و کتاب مالی)
+ * 4. Financials: Expenses, Incomes, Transfers, Debts, Receivables (حساب و کتاب مالی)
  */
 export const financials = table(
   'financials',
@@ -72,15 +124,18 @@ export const financials = table(
     id: integer('id').primaryKey({ autoIncrement: true }),
     userId: integer('user_id').notNull(),
     chatId: integer('chat_id').notNull(),
-    type: text('type').notNull(), // expense, income, debt (بدهی من), receivable (طلب من)
+    type: text('type').notNull(), // expense, income, transfer, debt (بدهی من), receivable (طلب من)
     title: text('title').notNull(),
     amount: real('amount').notNull(),
-    accountName: text('account_name'), // بانک خاورمیانه, سینا, نقدی
+    originalAmount: real('original_amount'), // حفظ مبلغ اولیه بدهی/طلب پیش از بازپرداخت‌های جزئی
+    accountName: text('account_name'), // بانک مبدا یا حساب تراکنش
+    toAccountName: text('to_account_name'), // بانک مقصد در انتقال بین‌بانکی
     entityId: integer('entity_id'),
     projectId: integer('project_id'),
     personName: text('person_name'),
-    status: text('status').default('pending'), // pending, completed, cleared
+    status: text('status').default('pending'), // pending (برای بدهی/طلب باز), completed (تسویه‌شده یا خرج/درآمد قطعی)
     dueDate: text('due_date'),
+    photoFileId: text('photo_file_id'), // تصویر رسید یا فاکتور پیوست‌شده
     notes: text('notes'),
     createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
   },
@@ -91,7 +146,7 @@ export const financials = table(
 );
 
 /**
- * 4. Actions: Reminders, Tasks, Meetings with Exact Due Date (کارها و یادآوری‌ها)
+ * 5. Actions: Reminders, Tasks, Meetings with Exact Due Date & Recurrence (کارها و یادآوری‌ها)
  */
 export const actions = table(
   'actions',
@@ -101,8 +156,9 @@ export const actions = table(
     chatId: integer('chat_id').notNull(),
     title: text('title').notNull(),
     type: text('type').default('reminder'), // reminder, task, meeting
-    dueAt: text('due_at'), // readable: "2026-11-09 10:00"
+    dueAt: text('due_at'), // readable: "۱۴۰۵/۰۸/۲۰ ساعت ۱۰:۰۰"
     dueTimestamp: integer('due_timestamp'), // unix seconds for cron lookups
+    recurrence: text('recurrence'), // null, 'daily', 'weekly', 'monthly'
     entityId: integer('entity_id'),
     projectId: integer('project_id'),
     isNotified: integer('is_notified').default(0), // 0: unnotified, 1: notified
@@ -117,27 +173,33 @@ export const actions = table(
 );
 
 /**
- * 5. Archive Notes: Meeting Minutes, Ideas, Background Knowledge (بایگانی یادداشت‌ها و جلسات)
+ * 6. Archive Notes: Self-Organizing Knowledge, Meeting Minutes, Ideas, Locations (بایگانی هوشمند یادداشت‌ها)
  */
 export const archiveNotes = table(
   'archive_notes',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
     userId: integer('user_id').notNull(),
+    topicKey: text('topic_key'), // کلید یکتای موضوعی برای جایگزینی خودکار (مثلاً: محل_پاسپورت)
+    keywords: text('keywords'), // کلمات کلیدی و تگ‌ها برای جستجوی سریع
     title: text('title').notNull(),
     content: text('content').notNull(),
     entityId: integer('entity_id'),
     projectId: integer('project_id'),
-    category: text('category').default('general'), // meeting_log, idea, fact, general
+    category: text('category').default('general'), // meeting_log, idea, fact, location, credential, general
+    status: text('status').default('active'), // active, superseded
+    supersededBy: integer('superseded_by'), // ارجاع به یادداشت جدیدتر
+    photoFileId: text('photo_file_id'),
     createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
   },
   (t) => ({
     userNotesIdx: index('idx_archive_notes_user').on(t.userId, t.category),
+    userNotesTopicIdx: index('idx_archive_notes_topic').on(t.userId, t.topicKey, t.status),
   })
 );
 
 /**
- * 6. Conversations: Short-term memory & session management (جلسات چت جاری)
+ * 7. Conversations: Short-term memory & session management (جلسات چت جاری)
  */
 export const conversations = table(
   'conversations',
@@ -155,24 +217,28 @@ export const conversations = table(
 );
 
 /**
- * 7. User Profile: Long-term traits and facts about the user themselves (شناخت شما)
+ * 8. User Profile: Long-term traits and facts about the user themselves (شناخت پویا از کاربر)
  */
 export const userProfile = table(
   'user_profile',
   {
     id: integer('id').primaryKey({ autoIncrement: true }),
     userId: integer('user_id').notNull(),
+    topicKey: text('topic_key'), // مثلاً: شغل, قهوه_مورد_علاقه, شهر_محل_سکونت
     fact: text('fact').notNull(), // "علاقه به قهوه تلخ", "شغل: برنامه نویس"
     category: text('category').default('general'), // preference, habit, work, personal
+    status: text('status').default('active'), // active, superseded
+    supersededBy: integer('superseded_by'),
     createdAt: integer('created_at', { mode: 'timestamp' }).default(sql`(unixepoch())`),
   },
   (t) => ({
     userProfileIdx: index('idx_user_profile_user').on(t.userId),
+    userProfileTopicIdx: index('idx_user_profile_topic').on(t.userId, t.topicKey, t.status),
   })
 );
 
 /**
- * Legacy Items Table: kept for backward-compatibility with past entries
+ * Legacy Items Table: kept in schema for backward migration safety
  */
 export const items = table(
   'items',
@@ -198,7 +264,7 @@ export const items = table(
 );
 
 /**
- * Settings Table: stores runtime configs
+ * Settings Table: stores global bot runtime configs (API keys, owner_id, allowed_users)
  */
 export const settings = table('settings', {
   key: text('key').primaryKey(),

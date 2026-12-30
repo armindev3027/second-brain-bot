@@ -1,84 +1,82 @@
 /**
- * gemini.js — Intelligent Multi-Faceted Brain & Conversational Companion Engine
+ * gemini.js — Single-Pass Multimodal AI Engine with O(1) Context Router & Multi-Action CRUD
  */
-import { fetch } from 'sdk';
+import { fetch, db } from 'sdk';
+import { eq, desc } from 'sdk/db';
+import { financials } from '../schema.js';
 import { getSetting } from './config.js';
-import { getCurrentContext } from './persian.js';
+import { getCurrentContext, normalizePersianText, parseIranianBankSms, formatAmount } from './persian.js';
 import {
   findOrCreateEntity,
+  linkEntityRelation,
   findOrCreateProject,
-  recordFinancial,
+  executeFinancialEntry,
+  executeTransfer,
+  undoOrDeleteFinancial,
+  updateFinancialEntry,
+  updateOrSetAccount,
   recordAction,
-  recordArchiveNote,
-  recordUserFact,
-  getUserProfileSummary,
-  getRelevantEntitiesContext,
+  updateActionEntry,
+  toggleActionCompleted,
+  deleteAction,
+  upsertSmartNote,
+  upsertSmartUserFact,
   getSessionHistory,
   recordConversationTurn,
   getCurrentSessionId,
-  getFinancialSummary,
   recordTokenUsage,
-  getAccountsSummary,
-  updateOrSetAccount,
-  transferBetweenAccounts,
-  getActiveRemindersSummary,
-  getRelevantNotesContext,
 } from './archivist.js';
+import { buildSmartContext, executeDeepDbQuery } from './context_router.js';
 import { getWeather } from './weather.js';
 import { searchWeb } from './search.js';
 
-function buildSystemPrompt(ctx, userProfileText, entityContextText, bankContextText, remindersContextText, notesContextText) {
-  return `تو «مغز دوم» (Second Brain)، همکار و دستیار صمیمی و امین کاربر هستی.
+function buildSystemPrompt(
+  ctx,
+  userProfileText,
+  entityContextText,
+  bankContextText,
+  remindersContextText,
+  notesContextText
+) {
+  return `تو «مغز دوم» (Second Brain)، همکار، منشی هوشمند و دستیار صمیمی و امین کاربر هستی.
 
 اطلاعات زمان و تقویم فعلی (به وقت دقیق تهران، ایران):
 - ساعت کنونی به وقت تهران: ${ctx.tehranTime}
-- تاریخ خورشیدی (شمسی): ${ctx.persianFull} (روز ${ctx.weekday})
+- تاریخ خورشیدی (شمسی): ${ctx.persianFull} (${ctx.jalaliSlash} - روز ${ctx.weekday})
 - تاریخ میلادی امروز: ${ctx.gregorian}
 - زمان کنونی یونیکس (ثانیه): ${ctx.unixNow}
 
-${bankContextText ? `موجودی حساب‌ها و بانک‌های ثبت‌شده تا الان:\n${bankContextText}\n` : ''}
-${remindersContextText ? `وضعیت یادآورهای فعال در صف:\n${remindersContextText}\n` : ''}
+${bankContextText ? `وضعیت حساب‌ها، بانک‌ها و آخرین تراکنش‌ها:\n${bankContextText}\n` : ''}
+${remindersContextText ? `یادآورها و کارهای فعال در صف:\n${remindersContextText}\n` : ''}
 ${userProfileText ? `شناخت پس‌زمینه کاربر:\n${userProfileText}\n` : ''}
-${entityContextText ? `پرونده‌های اشخاص مرتبط:\n${entityContextText}\n` : ''}
-${notesContextText ? `یادداشت‌ها و اطلاعات ثبت‌شده در بایگانی:\n${notesContextText}\n` : ''}
+${entityContextText ? `پرونده اشخاص و روابط مرتبط:\n${entityContextText}\n` : ''}
+${notesContextText ? `یادداشت‌ها و مکان اشیاء در بایگانی فعال:\n${notesContextText}\n` : ''}
 
-قوانین به شدت مهم و قطعی (رعایت ۱۰۰٪ الزامی):
-۱. نقش تو فقط مغز دوم است؛ نه مشاور، نه ناظم و نه مدرس!
-   - هرگز و تحت هیچ شرایطی نصیحت یا توصیه کلیشه‌ای نکن (مثل «برو اینترنت‌بانک»، «اپلیکیشن همراه بانک رو باز کن»، «من دسترسی مستقیم ندارم»). کاربر خودش این‌ها را می‌داند. فقط داده‌های دیتابیس را مستقیم و شفاف بگو.
+قوانین طلایی و قطعی (رعایت ۱۰۰٪ الزامی):
+۱. نقش تو فقط مغز دوم و منشی دقیق است؛ نه مشاور، نه ناظم و نه معلم اخلاق!
+   - هرگز نصیحت یا توصیه کلیشه‌ای نکن (مثل «برو اینترنت‌بانک»، «اپلیکیشن همراه بانک رو باز کن»، «من دسترسی مستقیم ندارم»، «به پزشک مراجعه کن»، «آب بنوش»). فقط داده‌های دیتابیس را مستقیم، گرم و شفاف بگو.
    - اگر کاربر موجودی بانکی را پرسید که در دیتابیس ثبت نشده، صراحتاً و بدون هیچ توصیه بانکی بگو: «برای بانک [نام] موجودی ثبت نشده است.» و سپس موجودی بانک‌های ثبت‌شده‌اش را کوتاه لیست کن.
-   - هرگز اطلاعات هویتی کاربر (سن، شغل) یا معرفی خودت را در پیام‌های عادی تکرار نکن مگر اینکه کاربر دقیقاً بپرسد «من کی هستم؟» یا «اسمت چیه؟».
-   - اگر کاربر از خستگی یا روز شلوغش گفت، مثل یک رفیق و همکار واقعی با لحن گرم و صمیمی همدلی کن و هرگز موعظه یا نسخه پزشکی نپیچ.
+   - اگر کاربر از خستگی یا روز شلوغش گفت، مثل یک رفیق و همکار واقعی با لحن گرم و صمیمی همدلی کن و هرگز نسخه پزشکی نپیچ.
 
-۲. قانون طلایی ایزوله‌سازی پاسخ (Zero State Carry-over):
-   - متن فیلد reply باید فقط و منحصراً پاسخ مستقیم به *آخرین پیام کاربر* باشد.
-   - کپی کردن یا تکرار کردن پاسخ‌های پیام قبلی، موضوعات پیام قبلی، یا نام بانک‌ها یا کارهای قبلی در پیامی که به آن‌ها ربطی ندارد اکیداً ممنوع است!
-   - اگر کاربر فقط پرسید «ساعت چنده؟»، فقط ساعت و تاریخ را بگو، بدون هیچ اشاره‌ای به یادآورها، بانک‌ها یا سلام‌های قبلی.
+۲. قانون ایزوله‌سازی پاسخ (Zero State Carry-over):
+   - متن فیلد reply باید فقط و منحصراً پاسخ مستقیم به *آخرین پیام (یا ویس/عکس) کاربر* باشد.
+   - هرگز پاسخ‌ها یا موضوعات پیام‌های قبلی (مثل یادآور قبلی یا بانک قبلی) را در پیامی که به آن‌ها ربطی ندارد تکرار نکن.
+   - اگر کاربر فقط پرسید «ساعت چنده؟»، فقط ساعت و تاریخ را بگو و هیچ یادآور یا تراکنشی ثبت نکن.
 
-۳. مدیریت بانک‌ها و انتقال بین‌بانکی:
-   - اگر کاربر واریز به بانکی را گفت و موجودی قبلی را هم گفت، موجودی جدید را محاسبه کن و فیلد account را با name و balance جدید پر کن. فیلد financial را هم با type: 'income' پر کن.
-   - اگر کاربر انتقال بین دو حساب را گفت (مثلاً «۵۰۰ تومن از سامان زدم به بلو»)، فیلد transfer را پر کن: { fromAccount: 'سامان', toAccount: 'بلو', amount: 500000 }.
-   - اگر کاربر اعلام کرد واریز قبلی به حساب دیگری بوده و اشتباه کرده، انتقال یا اصلاح حساب را فوراً اعمال کن.
+۳. استخراج چندگانه و عملیات CRUD کامل (ثبت، ویرایش، حذف، اصلاح اشتباه):
+   - اگر پیام یا ویس کاربر شامل چند درخواست همزمان بود (مثلاً ۲ خرج، ۱ معرفی شخص و ۲ یادآور)، همه آن‌ها را در آرایه‌های متناظر (financials, entities, relations, actions, notes) به طور کامل پر کن.
+   - اگر کاربر اعلام کرد در پیام قبلی اشتباه کرده (مثلاً «نه اشتباه شد به بلو نزدم، به صادرات زدم» یا «مبلغش ۵۰۰ نبود ۴۰۰ بود»)، به لیست آخرین تراکنش‌ها نگاه کن و با operation: 'update' و targetId همان تراکنش، حساب یا مبلغ آن را اصلاح کن (یا تراکنش اشتباه را delete کن).
+   - اگر کاربر گفت یادآوری یا کاری انجام شد یا کنسل شد، در actions با operation: 'complete' یا 'delete' و targetId آن را اعمال کن.
 
-۴. یادآورها و تسک‌ها:
-   - فیلد action را فقط اگر کاربر در پیام همین نوبت صراحتاً درخواست زمان‌دار جدیدی داد پر کن. اگر پیام کاربر درباره چیز دیگری است (ساعت، آب‌وهوا، موجودی، احوالپرسی)، action را حتماً null بگذار.
-   - اگر پیام کاربر همزمان شامل چند درخواست بود (مثلاً خرج، ثبت شخص و یادآور)، همه بخش‌های متناظر (financial, entity, action) را همزمان با دقت پر کن.
+۴. مدیریت بانک‌ها، بدهی/طلب و تسویه:
+   - اگر کاربر واریز به بانکی را گفت و موجودی قبلی را هم گفت، موجودی کل جدید را در newBalance محاسبه کن (مثلاً ۲.۵ میلیون واریز + ۱ میلیون قبلی = ۳۵۰۰۰۰۰).
+   - برای انتقال بین دو حساب خود کاربر، از transfers استفاده کن: [{ fromAccount, toAccount, amount }].
+   - وقتی کاربر به کسی قرض می‌دهد: type: 'receivable' (طلب). وقتی از کسی قرض می‌گیرد: type: 'debt' (بدهی).
+   - وقتی کسی تمام یا بخشی از بدهی‌اش را به کاربر پس می‌دهد: type: 'income' با personName و عنوان «بازپرداخت بدهی».
 
-۵. پرونده اشخاص، بدهی‌ها، تسویه‌ها و بازپرداخت:
-   - اگر کاربر گفت فلانی فلان نسبت را دارد (مثلاً «سارا دخترخاله من هست» یا «محمد برادر علی است»)، فیلد entity را با نام و نسبت دقیق پر کن.
-   - اگر کسی بخشی از قرضش را پس داد، در financial با type: 'income' و personName و عنوان بازپرداخت ثبت کن.
-   - اگر کاربر میزان طلب یا بدهی را پرسید، به پرونده نگاه کن و طلب باقی‌مانده و تسویه‌نشده را دقیق بگو.
-   - اگر کاربر پرسید «چقدر ازش پول گرفتم؟» یا با ضمیر پرسید، به پرونده همان شخص نگاه کن.
-
-۶. بایگانی یادداشت‌ها و اصل به‌روزرسانی (Memory Override):
-   - اگر کاربر اطلاعاتی برای به خاطر سپردن گفت (مثلاً جای کلید، پاسپورت، مدارک، رمزها، ایده پروژه)، در فیلد archiveNote ذخیره کن.
-   - اگر در یادداشت‌های بایگانی چند وضعیت برای یک شیء وجود داشت، اولین یادداشت (جدیدترین) معتبر است و مکان‌های قبلی منسوخ شده‌اند.
-
-۷. نام بانک‌ها:
-   - فقط نام‌های رسمی بانک‌ها (مثل خاورمیانه، سینا، ملت، ملی، سامان، بلو، تجارت، صادرات، پاسارگاد و...) مجاز هستند. از ساختن نام‌های من‌درآوردی مثل «مغز دوم» یا «متفرقه» اکیداً خودداری کن.
-
-۸. جستجوی وب (searchQuery):
-   - فیلد searchQuery را فقط و فقط اگر کاربر سوالی درباره اخبار روز، نرخ لحظه‌ای طلا/دلار/ارز، یا یک موضوع بیرونی از وب پرسید پر کن.
-   - برای استعلام بدهی، موجودی، طلب، اشخاص آشنا، یا سوالات شخصی کاربر اکیداً searchQuery را null بگذار.`;
+۵. گراف اشخاص و حافظه خودسازمان‌دهنده (Memory Override):
+   - اگر کاربر نسبت یا نقش کسی را گفت (مثلاً «سارا دخترخاله من هست» یا «محمد برادر علی است»)، هم در entities با role دقیق ('دخترخاله' یا 'برادر علی') ثبت کن و هم در relations یال ارتباطی را پر کن.
+   - برای مکان اشیاء، مدارک، پاسپورت، سوییچ، رمزها و ایده‌ها، در notes یک topicKey استاندارد بگذار (مثل 'وضعیت_پاسپورت' یا 'وضعیت_سوییچ') تا اگر مکان شیء عوض شد، خودکار جایگزین مکان قبلی شود. هنگام پاسخ دادن، فقط آخرین مکان معتبر در یادداشت‌های فعال را بگو.`;
 }
 
 const RESPONSE_SCHEMA = {
@@ -86,101 +84,212 @@ const RESPONSE_SCHEMA = {
   properties: {
     reply: {
       type: 'STRING',
-      description: 'Direct concise response strictly and only to the latest user turn. Never repeat, copy or prefix previous conversation turns or previous assistant answers.',
+      description:
+        'Direct, warm, concise Persian response strictly to the latest user turn. Never echo previous turns.',
     },
     weatherCity: { type: 'STRING', nullable: true },
     searchQuery: { type: 'STRING', nullable: true },
-    account: {
+    dbQuery: {
       type: 'OBJECT',
       nullable: true,
+      description: 'Optional deep SQLite search when user asks for historical totals or full archive search',
       properties: {
-        name: { type: 'STRING' },
-        balance: { type: 'NUMBER', nullable: true },
-        delta: { type: 'NUMBER', nullable: true },
-      },
-      required: ['name'],
-    },
-    transfer: {
-      type: 'OBJECT',
-      nullable: true,
-      description: 'Transfer funds from one bank account to another',
-      properties: {
-        fromAccount: { type: 'STRING' },
-        toAccount: { type: 'STRING' },
-        amount: { type: 'NUMBER' },
-      },
-      required: ['fromAccount', 'toAccount', 'amount'],
-    },
-    entity: {
-      type: 'OBJECT',
-      nullable: true,
-      properties: {
-        name: { type: 'STRING' },
-        role: {
-          type: 'STRING',
-          nullable: true,
-          description: 'Relationship or role of the person (e.g. دخترخاله, برادر علی, همکار). MUST NOT BE NULL when user specifies a relationship.',
-        },
-        traits: { type: 'STRING', nullable: true },
-        summary: { type: 'STRING', nullable: true },
-      },
-      required: ['name'],
-    },
-    project: {
-      type: 'OBJECT',
-      nullable: true,
-      properties: {
-        name: { type: 'STRING' },
-        description: { type: 'STRING', nullable: true },
-      },
-      required: ['name'],
-    },
-    financial: {
-      type: 'OBJECT',
-      nullable: true,
-      properties: {
-        type: { type: 'STRING', enum: ['expense', 'income', 'debt', 'receivable'] },
-        title: { type: 'STRING' },
-        amount: { type: 'NUMBER' },
-        accountName: { type: 'STRING', nullable: true },
-        newBalance: { type: 'NUMBER', nullable: true },
+        domain: { type: 'STRING', enum: ['financials', 'notes', 'actions', 'entities'] },
+        keyword: { type: 'STRING', nullable: true },
         personName: { type: 'STRING', nullable: true },
-        dueDate: { type: 'STRING', nullable: true },
-        notes: { type: 'STRING', nullable: true },
+        type: { type: 'STRING', nullable: true },
       },
-      required: ['type', 'title', 'amount'],
+      required: ['domain'],
     },
-    action: {
-      type: 'OBJECT',
+    entities: {
+      type: 'ARRAY',
       nullable: true,
-      description: 'Schedule a new reminder, task, or meeting ONLY if explicitly requested in this specific turn. Otherwise null.',
-      properties: {
-        title: { type: 'STRING' },
-        type: { type: 'STRING', enum: ['reminder', 'task', 'meeting'] },
-        dueAt: { type: 'STRING', nullable: true },
-        dueTimestamp: { type: 'NUMBER', nullable: true },
-        notes: { type: 'STRING', nullable: true },
+      items: {
+        type: 'OBJECT',
+        properties: {
+          name: { type: 'STRING' },
+          role: {
+            type: 'STRING',
+            nullable: true,
+            description: 'Exact relationship or role (e.g. دخترخاله, برادر علی, همکار)',
+          },
+          traits: { type: 'STRING', nullable: true },
+        },
+        required: ['name'],
       },
-      required: ['title'],
     },
-    archiveNote: {
-      type: 'OBJECT',
+    relations: {
+      type: 'ARRAY',
       nullable: true,
-      properties: {
-        title: { type: 'STRING' },
-        content: { type: 'STRING' },
-        category: { type: 'STRING', enum: ['meeting_log', 'idea', 'fact', 'general'] },
+      items: {
+        type: 'OBJECT',
+        properties: {
+          sourceName: { type: 'STRING' },
+          targetName: { type: 'STRING' },
+          relation: { type: 'STRING' },
+        },
+        required: ['sourceName', 'targetName', 'relation'],
       },
-      required: ['title', 'content'],
     },
-    userFact: {
-      type: 'OBJECT',
+    projects: {
+      type: 'ARRAY',
       nullable: true,
-      properties: {
-        fact: { type: 'STRING' },
-        category: { type: 'STRING', nullable: true },
+      items: {
+        type: 'OBJECT',
+        properties: {
+          name: { type: 'STRING' },
+          description: { type: 'STRING', nullable: true },
+        },
+        required: ['name'],
       },
-      required: ['fact'],
+    },
+    accountUpdates: {
+      type: 'ARRAY',
+      nullable: true,
+      description: 'Direct bank balance overrides when user states exact total balance without a transaction',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          name: { type: 'STRING' },
+          balance: { type: 'NUMBER' },
+        },
+        required: ['name', 'balance'],
+      },
+    },
+    transfers: {
+      type: 'ARRAY',
+      nullable: true,
+      items: {
+        type: 'OBJECT',
+        properties: {
+          fromAccount: { type: 'STRING' },
+          toAccount: { type: 'STRING' },
+          amount: { type: 'NUMBER' },
+          notes: { type: 'STRING', nullable: true },
+        },
+        required: ['fromAccount', 'toAccount', 'amount'],
+      },
+    },
+    financials: {
+      type: 'ARRAY',
+      nullable: true,
+      items: {
+        type: 'OBJECT',
+        properties: {
+          operation: {
+            type: 'STRING',
+            enum: ['create', 'update', 'delete'],
+            nullable: true,
+          },
+          targetId: {
+            type: 'NUMBER',
+            nullable: true,
+            description: 'ID of existing transaction when operation is update or delete',
+          },
+          type: {
+            type: 'STRING',
+            enum: ['expense', 'income', 'debt', 'receivable', 'transfer'],
+          },
+          title: { type: 'STRING' },
+          amount: { type: 'NUMBER' },
+          accountName: { type: 'STRING', nullable: true },
+          toAccountName: { type: 'STRING', nullable: true },
+          newBalance: {
+            type: 'NUMBER',
+            nullable: true,
+            description: 'Only set if user explicitly stated previous balance so total new balance is known',
+          },
+          personName: { type: 'STRING', nullable: true },
+          dueDate: { type: 'STRING', nullable: true },
+          notes: { type: 'STRING', nullable: true },
+        },
+        required: ['type', 'title', 'amount'],
+      },
+    },
+    actions: {
+      type: 'ARRAY',
+      nullable: true,
+      description:
+        'Reminders, tasks, or meetings ONLY if explicitly requested or updated in this turn',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          operation: {
+            type: 'STRING',
+            enum: ['create', 'update', 'complete', 'delete'],
+            nullable: true,
+          },
+          targetId: { type: 'NUMBER', nullable: true },
+          title: { type: 'STRING' },
+          type: { type: 'STRING', enum: ['reminder', 'task', 'meeting'], nullable: true },
+          relativeMinutes: {
+            type: 'NUMBER',
+            nullable: true,
+            description: 'Minutes from now if user gave a relative offset (e.g. 3 for "۳ دقیقه دیگه")',
+          },
+          jalaliDate: {
+            type: 'STRING',
+            nullable: true,
+            description: 'Jalali date if specified (e.g. "1405/08/20" or "20 آبان")',
+          },
+          timeStr: {
+            type: 'STRING',
+            nullable: true,
+            description: '24-hour time if specified (e.g. "20:00" for 8 PM)',
+          },
+          dueAt: { type: 'STRING', nullable: true },
+          dueTimestamp: { type: 'NUMBER', nullable: true },
+          recurrence: {
+            type: 'STRING',
+            enum: ['daily', 'weekly', 'monthly'],
+            nullable: true,
+          },
+          notes: { type: 'STRING', nullable: true },
+        },
+        required: ['title'],
+      },
+    },
+    notes: {
+      type: 'ARRAY',
+      nullable: true,
+      items: {
+        type: 'OBJECT',
+        properties: {
+          operation: {
+            type: 'STRING',
+            enum: ['create', 'supersede', 'delete'],
+            nullable: true,
+          },
+          targetId: { type: 'NUMBER', nullable: true },
+          topicKey: {
+            type: 'STRING',
+            nullable: true,
+            description: 'Canonical topic key for stateful items (e.g. وضعیت_پاسپورت, وضعیت_سوییچ)',
+          },
+          keywords: { type: 'STRING', nullable: true },
+          title: { type: 'STRING' },
+          content: { type: 'STRING' },
+          category: {
+            type: 'STRING',
+            enum: ['meeting_log', 'idea', 'fact', 'location', 'credential', 'general'],
+            nullable: true,
+          },
+        },
+        required: ['title', 'content'],
+      },
+    },
+    userFacts: {
+      type: 'ARRAY',
+      nullable: true,
+      items: {
+        type: 'OBJECT',
+        properties: {
+          topicKey: { type: 'STRING', nullable: true },
+          fact: { type: 'STRING' },
+          category: { type: 'STRING', nullable: true },
+        },
+        required: ['fact'],
+      },
     },
   },
   required: ['reply'],
@@ -192,7 +301,8 @@ function parseJsonResponse(rawText) {
   try {
     return JSON.parse(cleaned);
   } catch {
-    const match = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i) || cleaned.match(/\{[\s\S]*\}/);
+    const match =
+      cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i) || cleaned.match(/\{[\s\S]*\}/);
     if (match) {
       return JSON.parse(match[1] || match[0]);
     }
@@ -206,7 +316,7 @@ async function callGeminiApi(contents, systemInstruction, apiKey, model) {
     contents,
     systemInstruction: { parts: [{ text: systemInstruction }] },
     generationConfig: {
-      temperature: 0.1, // Lower temperature to avoid hallucination and repetition
+      temperature: 0.1,
       responseMimeType: 'application/json',
       responseSchema: RESPONSE_SCHEMA,
     },
@@ -230,7 +340,7 @@ async function callGeminiApi(contents, systemInstruction, apiKey, model) {
   const usage = data?.usageMetadata;
   const promptTokens = usage?.promptTokenCount || 0;
   const completionTokens = usage?.candidatesTokenCount || 0;
-  const totalTokens = usage?.totalTokenCount || (promptTokens + completionTokens);
+  const totalTokens = usage?.totalTokenCount || promptTokens + completionTokens;
 
   return {
     parsed,
@@ -242,21 +352,40 @@ async function callOpenRouterApi(contents, systemInstruction, apiKey, model) {
   const messages = [
     {
       role: 'system',
-      content: `${systemInstruction}\n\nخروجی شما باید دقیقاً یک شیء JSON با کلید 'reply' و در صورت نیاز فیلدهای اختیاری (account, entity, project, financial, action, archiveNote, userFact, weatherCity, searchQuery, financeQuery) باشد. هیچ متنی بیرون از JSON ننویس.`,
+      content: `${systemInstruction}\n\nخروجی شما باید فقط یک شیء JSON معتبر دارای کلید 'reply' و آرایه‌های اختیاری (entities, relations, projects, accountUpdates, transfers, financials, actions, notes, userFacts, dbQuery, weatherCity, searchQuery) باشد. هیچ متنی خارج از JSON ننویس.`,
     },
   ];
 
   for (const turn of contents) {
-    messages.push({
-      role: turn.role === 'model' ? 'assistant' : 'user',
-      content: turn.parts[0].text,
-    });
+    const parts = turn.parts || [];
+    const textPart = parts.find((p) => p.text);
+    const mediaPart = parts.find((p) => p.inlineData && p.inlineData.mimeType?.startsWith('image/'));
+
+    if (mediaPart && turn.role !== 'model') {
+      messages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text: textPart ? textPart.text : 'این تصویر را تحلیل و ثبت کن.' },
+          {
+            type: 'image_url',
+            image_url: {
+              url: `data:${mediaPart.inlineData.mimeType};base64,${mediaPart.inlineData.data}`,
+            },
+          },
+        ],
+      });
+    } else if (textPart) {
+      messages.push({
+        role: turn.role === 'model' ? 'assistant' : 'user',
+        content: textPart.text,
+      });
+    }
   }
 
   const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: {
-      'Authorization': `Bearer ${apiKey}`,
+      Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
       'HTTP-Referer': 'https://tgcloud.ai',
       'X-Title': 'Second Brain Personal Telegram Bot',
@@ -281,7 +410,7 @@ async function callOpenRouterApi(contents, systemInstruction, apiKey, model) {
   const usage = data?.usage;
   const promptTokens = usage?.prompt_tokens || 0;
   const completionTokens = usage?.completion_tokens || 0;
-  const totalTokens = usage?.total_tokens || (promptTokens + completionTokens);
+  const totalTokens = usage?.total_tokens || promptTokens + completionTokens;
 
   return {
     parsed,
@@ -290,79 +419,149 @@ async function callOpenRouterApi(contents, systemInstruction, apiKey, model) {
 }
 
 /**
- * Main AI Pipeline (Supports Gemini & OpenRouter)
+ * Normalizes AI output so both Array fields (`financials[]`) and legacy single-object fields (`financial`)
+ * work seamlessly across Gemini and OpenRouter models.
  */
-export async function processUserMessageWithAI(userId, chatId, userText, api = null, customModel = null) {
+export function normalizeStructuredOutput(raw = {}) {
+  const toArr = (arrField, singleField) => {
+    const list = [];
+    if (Array.isArray(arrField)) list.push(...arrField.filter(Boolean));
+    if (singleField && typeof singleField === 'object' && !Array.isArray(singleField)) {
+      list.push(singleField);
+    }
+    return list;
+  };
+
+  return {
+    reply: raw.reply || 'حله، انجام شد.',
+    weatherCity: raw.weatherCity || null,
+    searchQuery: raw.searchQuery || null,
+    dbQuery: raw.dbQuery || null,
+    entities: toArr(raw.entities, raw.entity),
+    relations: toArr(raw.relations, raw.relation),
+    projects: toArr(raw.projects, raw.project),
+    accountUpdates: toArr(raw.accountUpdates, raw.account),
+    transfers: toArr(raw.transfers, raw.transfer),
+    financials: toArr(raw.financials, raw.financial),
+    actions: toArr(raw.actions, raw.action),
+    notes: toArr(raw.notes, raw.archiveNote),
+    userFacts: toArr(raw.userFacts, raw.userFact),
+  };
+}
+
+/**
+ * Main AI Pipeline (Single-Pass with O(1) Pre-Router, Multimodal Voice/Photo & Multi-Action CRUD)
+ */
+export async function processUserMessageWithAI(
+  userId,
+  chatId,
+  userText,
+  api = null,
+  customModel = null,
+  mediaAttachment = null
+) {
   const provider = (await getSetting('ai_provider')) || 'gemini';
   const geminiKey = await getSetting('gemini_api_key');
   const openRouterKey = await getSetting('openrouter_api_key');
-  const preferredGeminiModel = customModel || (await getSetting('gemini_model')) || 'gemini-3-flash-preview';
-  const preferredOpenRouterModel = (await getSetting('openrouter_model')) || 'deepseek/deepseek-chat';
+  const preferredGeminiModel =
+    customModel || (await getSetting('gemini_model')) || 'gemini-3-flash-preview';
+  const preferredOpenRouterModel =
+    (await getSetting('openrouter_model')) || 'deepseek/deepseek-chat';
 
   if (provider === 'openrouter' && !openRouterKey) {
-    throw new Error('کلید OpenRouter تنظیم نشده است. می‌توانید با دستور `/set_openrouter <کلید>` آن را ثبت کنید، یا با دستور `/provider gemini` به هوش مصنوعی گوگل برگردید.');
+    throw new Error(
+      'کلید OpenRouter تنظیم نشده است. با دستور `/set_openrouter <کلید>` آن را ثبت کنید، یا با `/provider gemini` به جمینای برگردید.'
+    );
   }
 
   if (provider === 'gemini' && !geminiKey) {
-    throw new Error('کلید گوگل جمینای تنظیم نشده است. با دستور `/set_gemini <کلید>` آن را ثبت کنید.');
+    throw new Error(
+      'کلید گوگل جمینای تنظیم نشده است. با دستور `/set_gemini <کلید>` آن را ثبت کنید.'
+    );
   }
+
+  const effectiveUserText =
+    userText && userText.trim()
+      ? userText.trim()
+      : mediaAttachment?.mimeType?.startsWith('audio/')
+      ? 'لطفاً به این پیام صوتی کاربر با دقت گوش بده، تمام خواسته‌ها، هزینه‌ها، یادآورها یا یادداشت‌های داخل آن را استخراج و ثبت کن و پاسخ صمیمی بده.'
+      : mediaAttachment?.mimeType?.startsWith('image/')
+      ? 'لطفاً این تصویر رسید، فاکتور یا یادداشت را با دقت بخوان، مبلغ، بانک، شخص و موضوع را استخراج و در بخش مالی یا یادداشت ثبت کن و جزییات ثبت‌شده را بگو.'
+      : '';
 
   const dateCtx = getCurrentContext();
   const sessionId = await getCurrentSessionId(userId);
 
-  // 1. Context-Aware Targeted Drawer Injection (RAG)
-  // Only inject relevant drawers to prevent context contamination and echoing!
-  const isFinanceRelated = /(?:بانک|حساب|موجودی|پول|تومان|تومن|ریال|میلیون|هزار|واریز|کارت|خرج|خرید|فروش|درآمد|بدهی|طلب|پرداخت|انتقال|قرض|دستی|پس\s*داد|تسویه|وام|چک|سینا|خاورمیانه|ملت|بلو|صادرات|سپه|سامان|پاسارگاد)/i.test(userText);
-  const isReminderQuery = /یادآور|یاداور|کارها|برنامه|موعد|جلسه|قرار|لیست|فعال|آلارم/i.test(userText);
-
-  const userProfileText = await getUserProfileSummary(userId);
-  const entityContextText = await getRelevantEntitiesContext(userId, userText);
-  const bankContextText = isFinanceRelated ? await getAccountsSummary(userId) : '';
-  const remindersContextText = isReminderQuery ? await getActiveRemindersSummary(userId) : '';
-  const notesContextText = await getRelevantNotesContext(userId, userText);
+  // 1. Sub-5ms O(1) Token-Budgeted Smart Context Router
+  const smartCtx = await buildSmartContext(userId, effectiveUserText);
 
   const systemPrompt = buildSystemPrompt(
     dateCtx,
-    userProfileText,
-    entityContextText,
-    bankContextText,
-    remindersContextText,
-    notesContextText
+    smartCtx.userProfileText,
+    smartCtx.entityContextText,
+    smartCtx.bankContextText,
+    smartCtx.remindersContextText,
+    smartCtx.notesContextText
   );
 
-  // 2. Intelligent Context-Aware Session History
-  // Only inject previous turns if user specifically refers to previous conversation
-  const isContextDependent = /(?:^|\s)(این|اون|همین|همون|قبلی|چرا|چطور|دیگه چی|بیشتر|نه|منظورم|چقدر شد|چقدر بود|اونم|ازش|بهش|باهاش|براش|واسش)(?:$|\s|[،.!?])/i.test(userText);
-  const history = isContextDependent ? await getSessionHistory(userId, sessionId, 1) : [];
+  // 2. Session History: Load recent conversation turns when context-dependent or correction
+  const normInput = normalizePersianText(effectiveUserText);
+  const isContextDependent =
+    /(?:^|\s)(این|اون|همین|همون|قبلی|چرا|چطور|دیگه چی|بیشتر|نه|اشتباه|اصلاح|منظورم|چقدر شد|چقدر بود|اونم|ازش|بهش|باهاش|براش|واسش|پاکش|حذفش|کنسلش)(?:$|\s|[،.!?])/i.test(
+      normInput
+    );
+  const history = isContextDependent ? await getSessionHistory(userId, sessionId, 4) : [];
   const contents = [];
 
   for (const turn of history) {
     contents.push({
       role: turn.role === 'user' ? 'user' : 'model',
-      parts: [{ text: turn.role === 'user' ? turn.content : 'حله.' }],
+      parts: [{ text: turn.content }],
     });
   }
 
-  // Add current user turn
+  // Build current user turn (Text + optional Bank SMS Pre-Parser + Multimodal Audio/Image inlineData)
+  const parsedSms = parseIranianBankSms(effectiveUserText);
+  let promptUserText = effectiveUserText;
+  if (parsedSms) {
+    promptUserText += `\n\n[تحلیل قطعی پیامک بانکی ایران (تبدیل خودکار ریال به تومان): بانک=${parsedSms.bankName || 'نامشخص'} | نوع=${parsedSms.type === 'income' ? 'واریز/درآمد' : 'برداشت/خرج'} | مبلغ_تومان=${parsedSms.amountTomans || 0} | مانده_جدید_تومان=${parsedSms.balanceTomans ?? 'نامشخص'}]`;
+  }
+
+  const currentParts = [{ text: promptUserText }];
+  if (mediaAttachment && mediaAttachment.base64Data && mediaAttachment.mimeType) {
+    currentParts.push({
+      inlineData: {
+        mimeType: mediaAttachment.mimeType,
+        data: mediaAttachment.base64Data,
+      },
+    });
+  }
+
   contents.push({
     role: 'user',
-    parts: [{ text: userText }],
+    parts: currentParts,
   });
 
-  let structured = null;
+  let rawStructured = null;
   let tokenStats = null;
   let usedModel = '';
 
-  if (provider === 'openrouter') {
-    const res = await callOpenRouterApi(contents, systemPrompt, openRouterKey, preferredOpenRouterModel);
-    structured = res.parsed;
+  // Note: If mediaAttachment (voice/photo) is present and geminiKey exists, use Gemini multimodal
+  if (provider === 'openrouter' && (!mediaAttachment || !geminiKey)) {
+    const res = await callOpenRouterApi(
+      contents,
+      systemPrompt,
+      openRouterKey,
+      preferredOpenRouterModel
+    );
+    rawStructured = res.parsed;
     tokenStats = res.tokens;
     usedModel = preferredOpenRouterModel;
   } else {
-    // Gemini with fallback
     const models = [
       preferredGeminiModel,
       'gemini-3-flash-preview',
+      'gemini-2.5-flash',
       'gemini-3.5-flash',
       'gemini-3.5-flash-lite',
     ];
@@ -372,7 +571,7 @@ export async function processUserMessageWithAI(userId, chatId, userText, api = n
     for (const m of uniqueModels) {
       try {
         const res = await callGeminiApi(contents, systemPrompt, geminiKey, m);
-        structured = res.parsed;
+        rawStructured = res.parsed;
         tokenStats = res.tokens;
         usedModel = m;
         break;
@@ -382,12 +581,14 @@ export async function processUserMessageWithAI(userId, chatId, userText, api = n
       }
     }
 
-    if (!structured) {
+    if (!rawStructured) {
       throw lastError || new Error('خطا در ارتباط با سرویس هوش مصنوعی');
     }
   }
 
-  // 4. Record Token Usage
+  const structured = normalizeStructuredOutput(rawStructured);
+
+  // 3. Record Token Usage
   if (tokenStats && tokenStats.totalTokens > 0) {
     await recordTokenUsage(
       userId,
@@ -398,118 +599,283 @@ export async function processUserMessageWithAI(userId, chatId, userText, api = n
     );
   }
 
-  // 5. Background Faceted Archiving Execution
-  let linkedEntityId = null;
-  let linkedProjectId = null;
+  // 4. Deterministic Multi-Action Execution Pipeline
+  let primaryEntityId = null;
+  let primaryProjectId = null;
+  const undoTargets = [];
 
-  // A. Entity
-  let entityToSave = structured.entity;
-  if (!entityToSave && structured.financial?.personName) {
-    entityToSave = { name: structured.financial.personName };
-  }
-  if (!entityToSave) {
-    const relIntroMatch = userText.match(/([\w\u0600-\u06FF]+)\s+(?:برادر|خواهر|دخترخاله|پسرخاله|دخترعمو|پسرعمو|همسر|همکار|رفیق|دوست|مدیر|پدر|مادر)\s+[\w\u0600-\u06FF]+/i);
-    if (relIntroMatch) {
-      entityToSave = { name: relIntroMatch[1].trim() };
+  // A. Entities & Regex Fallback for Relationship Introductions
+  const entitiesToProcess = [...structured.entities];
+  for (const fin of structured.financials) {
+    if (fin.personName && !entitiesToProcess.some((e) => e.name === fin.personName)) {
+      entitiesToProcess.push({ name: fin.personName });
     }
   }
 
-  if (entityToSave && entityToSave.name) {
-    let entityRole = entityToSave.role;
+  const relIntroMatch = effectiveUserText.match(
+    /([\w\u0600-\u06FF]+)\s+((?:برادر|خواهر|دخترخاله|پسرخاله|دخترعمو|پسرعمو|دخترعمه|پسرعمه|همسر|همکار|رفیق|دوست|مدیر|پدر|مادر)\s+[\w\u0600-\u06FF]+)/i
+  );
+  if (relIntroMatch && entitiesToProcess.length === 0) {
+    entitiesToProcess.push({
+      name: relIntroMatch[1].trim(),
+      role: relIntroMatch[2].trim(),
+    });
+  }
+
+  for (const ent of entitiesToProcess) {
+    if (!ent || !ent.name) continue;
+    let entityRole = ent.role;
     if (!entityRole || entityRole === 'فرد' || entityRole === 'شخص') {
-      const relMatch = userText.match(/(?:برادر|خواهر|دخترخاله|پسرخاله|دخترعمو|پسرعمو|دخترعمه|پسرعمه|همسر|همکار|رفیق|دوست|مدیر|پدر|مادر)\s+[\w\u0600-\u06FF]+/i);
+      const relMatch = effectiveUserText.match(
+        /(?:برادر|خواهر|دخترخاله|پسرخاله|دخترعمو|پسرعمو|دخترعمه|پسرعمه|همسر|همکار|رفیق|دوست|مدیر|پدر|مادر)\s+[\w\u0600-\u06FF]+/i
+      );
       if (relMatch) entityRole = relMatch[0].trim();
     }
-    const e = await findOrCreateEntity(
-      userId,
-      entityToSave.name,
-      entityRole,
-      entityToSave.traits
+    const savedEnt = await findOrCreateEntity(userId, ent.name, entityRole, ent.traits);
+    if (savedEnt && !primaryEntityId) primaryEntityId = savedEnt.id;
+  }
+
+  // B. Knowledge Graph Relations
+  for (const rel of structured.relations) {
+    if (rel && rel.sourceName && rel.relation) {
+      await linkEntityRelation(userId, rel.sourceName, rel.targetName || 'من', rel.relation);
+    }
+  }
+
+  // C. Projects
+  for (const proj of structured.projects) {
+    if (proj && proj.name) {
+      const savedProj = await findOrCreateProject(
+        userId,
+        proj.name,
+        primaryEntityId,
+        proj.description
+      );
+      if (savedProj && !primaryProjectId) primaryProjectId = savedProj.id;
+    }
+  }
+
+  // D. Bank Transfers
+  const isFinanceIntent =
+    Boolean(mediaAttachment) ||
+    /(?:بانک|حساب|موجودی|پول|تومان|تومن|ریال|میلیون|هزار|واریز|کارت|خرج|خرید|فروش|درآمد|بدهی|طلب|پرداخت|انتقال|قرض|دستی|پس\s*داد|تسویه|وام|چک|سینا|خاورمیانه|ملت|بلو|صادرات|سپه|سامان|پاسارگاد|ملی|تجارت|رفاه|رسالت)/i.test(
+      normInput
     );
-    if (e) linkedEntityId = e.id;
+
+  const isCorrectionIntent = /(?:نه\s*اشتباه|اشتباه\s*شد|اصلاح|به\s*جای|نزدم|نریختم)/i.test(
+    normInput
+  );
+
+  let handledByTransferOrFin = false;
+
+  for (const tr of structured.transfers) {
+    if (tr && tr.fromAccount && tr.toAccount && Number(tr.amount) > 0) {
+      const res = await executeTransfer(userId, chatId, {
+        fromAccount: tr.fromAccount,
+        toAccount: tr.toAccount,
+        amount: tr.amount,
+        notes: tr.notes,
+        photoFileId: mediaAttachment?.photoFileId || null,
+      });
+      if (res?.transaction) {
+        handledByTransferOrFin = true;
+        undoTargets.push({ type: 'fin', id: res.transaction.id });
+      }
+    }
   }
 
-  // B. Project
-  if (structured.project && structured.project.name) {
-    const p = await findOrCreateProject(
-      userId,
-      structured.project.name,
-      linkedEntityId,
-      structured.project.description
+  // E. Financials (Create, Update, Delete & Smart Mind-Change Correction)
+  if (isFinanceIntent && structured.financials.length > 0) {
+    for (const fin of structured.financials) {
+      if (!fin) continue;
+      const op = fin.operation || 'create';
+
+      if (op === 'delete' && fin.targetId) {
+        await undoOrDeleteFinancial(userId, fin.targetId);
+        handledByTransferOrFin = true;
+        continue;
+      }
+
+      if (op === 'update' && fin.targetId) {
+        const res = await updateFinancialEntry(userId, fin.targetId, fin);
+        if (res?.transaction) handledByTransferOrFin = true;
+        continue;
+      }
+
+      // Smart Mind-Change Correction Detector:
+      // If user explicitly said "نه اشتباه شد به بلو نزدم، به صادرات زدم" and AI emitted a 'create' instead of 'update',
+      // automatically amend the latest matching transaction so the old bank is reversed!
+      if (isCorrectionIntent && !fin.targetId && Number(fin.amount) > 0) {
+        const lastTx = await db
+          .select()
+          .from(financials)
+          .where(eq(financials.userId, userId))
+          .orderBy(desc(financials.id))
+          .limit(1)
+          .get();
+
+        if (
+          lastTx &&
+          (Math.abs(lastTx.amount - Number(fin.amount)) < 1 ||
+            lastTx.accountName !== fin.accountName)
+        ) {
+          const updated = await updateFinancialEntry(userId, lastTx.id, {
+            amount: fin.amount,
+            accountName: fin.accountName,
+            type: fin.type || lastTx.type,
+            title: fin.title || lastTx.title,
+          });
+          if (updated?.transaction) {
+            handledByTransferOrFin = true;
+            undoTargets.push({ type: 'fin', id: updated.transaction.id });
+            continue;
+          }
+        }
+      }
+
+      if (Number(fin.amount) > 0) {
+        // Check if accountUpdates has an explicit total newBalance for this same bank
+        const matchingAccUpdate = structured.accountUpdates.find(
+          (a) =>
+            a &&
+            a.name &&
+            fin.accountName &&
+            normalizePersianText(a.name).includes(normalizePersianText(fin.accountName))
+        );
+        const explicitNewBalance =
+          fin.newBalance !== undefined && fin.newBalance !== null
+            ? fin.newBalance
+            : matchingAccUpdate?.balance !== undefined
+            ? matchingAccUpdate.balance
+            : parsedSms?.balanceTomans !== undefined && parsedSms?.balanceTomans !== null
+            ? parsedSms.balanceTomans
+            : null;
+
+        const exactAmount =
+          parsedSms && parsedSms.amountTomans && fin.amount === parsedSms.amountTomans * 10
+            ? parsedSms.amountTomans
+            : fin.amount;
+
+        const res = await executeFinancialEntry(userId, chatId, {
+          type: fin.type,
+          title: fin.title,
+          amount: exactAmount,
+          accountName: fin.accountName || matchingAccUpdate?.name || parsedSms?.bankName,
+          toAccountName: fin.toAccountName,
+          newBalance: explicitNewBalance,
+          entityId: primaryEntityId,
+          projectId: primaryProjectId,
+          personName: fin.personName || entitiesToProcess[0]?.name,
+          dueDate: fin.dueDate,
+          photoFileId: mediaAttachment?.photoFileId || null,
+          notes: fin.notes,
+        });
+
+        if (res?.transaction) {
+          handledByTransferOrFin = true;
+          undoTargets.push({ type: 'fin', id: res.transaction.id });
+        }
+      }
+    }
+  }
+
+  // F. Direct Account Balance Updates (Only if not already applied via financials/transfers)
+  if (!handledByTransferOrFin && isFinanceIntent && structured.accountUpdates.length > 0) {
+    for (const acc of structured.accountUpdates) {
+      if (acc && acc.name && (acc.balance !== undefined || acc.delta !== undefined)) {
+        await updateOrSetAccount(
+          userId,
+          acc.name,
+          acc.balance !== undefined ? acc.balance : null,
+          acc.delta || 0
+        );
+      }
+    }
+  }
+
+  // G. Actions & Reminders (Create, Update, Complete, Delete)
+  const hasActionIntent =
+    Boolean(mediaAttachment) ||
+    /(?:یادم?\s*بنداز|یادآور|یاداور|به من بگو|آلارم|تسک|موعد|قرار|جلسه|برنامه|ساعت|دقیقه\s*دیگه|زنگ\s*بزن|تماس\s*بگیر|فراموش\s*نکن|کنسل|انجام\s*شد|تعویق)/i.test(
+      normInput
     );
-    if (p) linkedProjectId = p.id;
+
+  if (hasActionIntent && structured.actions.length > 0) {
+    for (const act of structured.actions) {
+      if (!act) continue;
+      const op = act.operation || 'create';
+
+      if (op === 'delete' && act.targetId) {
+        await deleteAction(userId, act.targetId);
+        continue;
+      }
+      if (op === 'complete' && act.targetId) {
+        await toggleActionCompleted(userId, act.targetId, 1);
+        continue;
+      }
+      if (op === 'update' && act.targetId) {
+        await updateActionEntry(userId, act.targetId, act);
+        continue;
+      }
+
+      if (act.title) {
+        const createdAct = await recordAction(userId, chatId, {
+          title: act.title,
+          type: act.type,
+          relativeMinutes: act.relativeMinutes,
+          jalaliDate: act.jalaliDate,
+          timeStr: act.timeStr,
+          dueAt: act.dueAt,
+          dueTimestamp: act.dueTimestamp,
+          recurrence: act.recurrence,
+          entityId: primaryEntityId,
+          projectId: primaryProjectId,
+          notes: act.notes,
+        });
+        if (createdAct) {
+          undoTargets.push({ type: 'act', id: createdAct.id });
+        }
+      }
+    }
   }
 
-  // C. Bank / Account Update & Transfers
-  if (structured.transfer && structured.transfer.amount > 0 && structured.transfer.fromAccount && structured.transfer.toAccount) {
-    await transferBetweenAccounts(
-      userId,
-      structured.transfer.fromAccount,
-      structured.transfer.toAccount,
-      structured.transfer.amount
-    );
-  } else if (structured.account && structured.account.name) {
-    await updateOrSetAccount(
-      userId,
-      structured.account.name,
-      structured.account.balance !== undefined ? structured.account.balance : null,
-      structured.account.delta || 0
-    );
+  // H. Self-Organizing Archive Notes (Create / Supersede / Delete)
+  for (const note of structured.notes) {
+    if (note && (note.content || note.title || note.operation === 'delete')) {
+      const savedNote = await upsertSmartNote(userId, {
+        targetId: note.targetId,
+        operation: note.operation || 'create',
+        topicKey: note.topicKey,
+        keywords: note.keywords,
+        title: note.title,
+        content: note.content,
+        entityId: primaryEntityId,
+        projectId: primaryProjectId,
+        category: note.category,
+        photoFileId: mediaAttachment?.photoFileId || null,
+      });
+      if (savedNote?.id) {
+        undoTargets.push({ type: 'note', id: savedNote.id });
+      }
+    }
   }
 
-  // D. Financial (Record only if current message explicitly mentioned money and not already transferred)
-  if (!structured.transfer && structured.financial && structured.financial.amount > 0 && isFinanceRelated) {
-    await recordFinancial(userId, chatId, {
-      type: structured.financial.type,
-      title: structured.financial.title,
-      amount: structured.financial.amount,
-      accountName: structured.financial.accountName || structured.account?.name,
-      newBalance: structured.financial.newBalance || structured.account?.balance,
-      entityId: linkedEntityId,
-      projectId: linkedProjectId,
-      personName: structured.financial.personName || structured.entity?.name,
-      dueDate: structured.financial.dueDate,
-      notes: structured.financial.notes,
-    });
+  // I. User Profile Facts
+  for (const uf of structured.userFacts) {
+    if (uf && uf.fact) {
+      await upsertSmartUserFact(userId, uf.fact, uf.category, uf.topicKey);
+    }
   }
 
-  // E. Action / Reminder (Record only if current message actually intended a task/reminder)
-  const hasActionIntent = /(?:یادم?\s*بنداز|یادآوری|یاداوری|به من بگو|آلارم|تسک|موعد|قرار|جلسه|برنامه\s*بریز|ساعت\s+\d+|دقیقه\s*دیگه|زنگ\s*بزن|تماس\s*بگیر|فراموش\s*نکن)/i.test(userText);
-  if (hasActionIntent && structured.action && structured.action.title) {
-    await recordAction(
-      userId,
-      chatId,
-      {
-        title: structured.action.title,
-        type: structured.action.type,
-        dueAt: structured.action.dueAt,
-        dueTimestamp: structured.action.dueTimestamp,
-        entityId: linkedEntityId,
-        projectId: linkedProjectId,
-        notes: structured.action.notes,
-      },
-      api
-    );
-  }
-
-  // F. Archive Note
-  if (structured.archiveNote && structured.archiveNote.content) {
-    await recordArchiveNote(userId, {
-      title: structured.archiveNote.title,
-      content: structured.archiveNote.content,
-      entityId: linkedEntityId,
-      projectId: linkedProjectId,
-      category: structured.archiveNote.category,
-    });
-  }
-
-  // G. User Profile Fact
-  if (structured.userFact && structured.userFact.fact) {
-    await recordUserFact(userId, structured.userFact.fact, structured.userFact.category);
-  }
-
-  // 6. Live Tools: Weather, Web Search, or Financial Query
+  // 5. Live Tools & Deep Database Search
   let finalReply = structured.reply;
+
+  if (structured.dbQuery && structured.dbQuery.domain) {
+    const deepResult = await executeDeepDbQuery(userId, structured.dbQuery);
+    if (deepResult) {
+      finalReply += `\n\n${deepResult}`;
+    }
+  }
 
   if (structured.weatherCity) {
     const weatherInfo = await getWeather(structured.weatherCity);
@@ -519,16 +885,17 @@ export async function processUserMessageWithAI(userId, chatId, userText, api = n
   if (structured.searchQuery) {
     const searchResults = await searchWeb(structured.searchQuery);
     if (searchResults) {
-      finalReply += `\n\n🔍 *نتایج وب:*\n${searchResults}`;
+      finalReply += `\n\n🔍 <b>نتایج وب:</b>\n${searchResults}`;
     }
   }
 
-  // 7. Record turn in conversation history (Save clean reply to prevent context bloat)
-  await recordConversationTurn(userId, sessionId, userText, structured.reply);
+  // 6. Save turn in conversation history
+  await recordConversationTurn(userId, sessionId, effectiveUserText, structured.reply);
 
   return {
     reply: finalReply,
     model: usedModel,
     tokens: tokenStats,
+    undoTargets,
   };
 }

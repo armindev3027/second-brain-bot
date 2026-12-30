@@ -1,39 +1,24 @@
-// endpoints/test_advanced.js — Advanced Hardcore Scenarios & Edge Cases
+// endpoints/test_advanced.js — Isolated, Owner-Guarded Advanced Scenarios & Edge Cases
 import { db, api } from 'sdk';
-import { eq, and, desc } from 'sdk/db';
+import { eq } from 'sdk/db';
 import {
   entities,
-  projects,
   accounts,
   financials,
   actions,
-  archiveNotes,
-  conversations,
-  userProfile,
-  tokenUsage,
-  items,
 } from '../schema.js';
 import { processUserMessageWithAI } from '../lib/gemini.js';
 import { startNewSession } from '../lib/archivist.js';
+import { assertAuthorizedEndpoint } from '../lib/config.js';
+import { wipeTestUserData } from './test_suite.js';
 
-export async function wipeAllData() {
-  await Promise.all([
-    db.delete(entities).run(),
-    db.delete(projects).run(),
-    db.delete(accounts).run(),
-    db.delete(financials).run(),
-    db.delete(actions).run(),
-    db.delete(archiveNotes).run(),
-    db.delete(conversations).run(),
-    db.delete(userProfile).run(),
-    db.delete(tokenUsage).run(),
-    db.delete(items).run(),
-  ]);
-}
+const TEST_USER_ID = 99999999;
 
 export default async function (input, ctx) {
-  const userId = input?.userId || 99999999;
-  const chatId = input?.chatId || 99999999;
+  await assertAuthorizedEndpoint(ctx, true);
+
+  const userId = TEST_USER_ID;
+  const chatId = TEST_USER_ID;
   const suite = input?.suite || 'compound';
   const logs = [];
 
@@ -52,38 +37,38 @@ export default async function (input, ctx) {
   }
 
   if (input?.wipe) {
-    await wipeAllData();
-    return { ok: true, message: 'All tables wiped.' };
+    await wipeTestUserData(userId);
+    return { ok: true, message: 'Isolated test user data wiped.' };
   }
 
   try {
-    // =========================================================
-    // ADVANCED SUITE 1: Compound Multi-Drawer Message in Single Turn
-    // =========================================================
     if (suite === 'compound') {
-      await wipeAllData();
+      await wipeTestUserData(userId);
 
       await step('Compound 1: Single turn with Expense + Entity + Reminder', async () => {
-        const text = 'امروز ۵۰۰ هزار تومان دادم به محمد بابت ناهار شرکت از کارت سامان، راستی محمد برادر علی هست، یادم هم بنداز ساعت ۸ شب بهش زنگ بزنم';
+        const text =
+          'امروز ۵۰۰ هزار تومان دادم به محمد بابت ناهار شرکت از کارت سامان، راستی محمد برادر علی هست، یادم هم بنداز ساعت ۸ شب بهش زنگ بزنم';
         const res = await processUserMessageWithAI(userId, chatId, text, api);
 
-        // 1. Verify Financial
-        const fins = await db.select().from(financials).all();
+        const fins = await db.select().from(financials).where(eq(financials.userId, userId)).all();
         const foundFin = fins.find((f) => f.amount === 500000 && f.accountName === 'سامان');
         if (!foundFin) {
           throw new Error(`Financial expense not recorded properly: ${JSON.stringify(fins)}`);
         }
 
-        // 2. Verify Entity
-        const ents = await db.select().from(entities).all();
-        const foundEnt = ents.find((e) => e.name?.includes('محمد') || e.aliases?.includes('محمد'));
+        const ents = await db.select().from(entities).where(eq(entities.userId, userId)).all();
+        const foundEnt = ents.find(
+          (e) => e.name?.includes('محمد') || e.aliases?.includes('محمد')
+        );
         if (!foundEnt || !foundEnt.role?.includes('برادر')) {
           throw new Error(`Entity Mohammad not recorded with role: ${JSON.stringify(ents)}`);
         }
 
-        // 3. Verify Reminder
-        const acts = await db.select().from(actions).all();
-        const foundAct = acts.find((a) => a.title?.includes('محمد') || a.title?.includes('تماس') || a.title?.includes('زنگ'));
+        const acts = await db.select().from(actions).where(eq(actions.userId, userId)).all();
+        const foundAct = acts.find(
+          (a) =>
+            a.title?.includes('محمد') || a.title?.includes('تماس') || a.title?.includes('زنگ')
+        );
         if (!foundAct) {
           throw new Error(`Action reminder not created: ${JSON.stringify(acts)}`);
         }
@@ -97,11 +82,8 @@ export default async function (input, ctx) {
       });
     }
 
-    // =========================================================
-    // ADVANCED SUITE 2: Partial Debt Repayment & Deduction
-    // =========================================================
     if (suite === 'repayment') {
-      await wipeAllData();
+      await wipeTestUserData(userId);
 
       await step('Repayment 1: Register 1M loan to Reza', async () => {
         const res = await processUserMessageWithAI(userId, chatId, 'به رضا ۱ میلیون دستی قرض دادم');
@@ -109,7 +91,11 @@ export default async function (input, ctx) {
       });
 
       await step('Repayment 2: Reza pays 400k back', async () => {
-        const res = await processUserMessageWithAI(userId, chatId, 'رضا امروز ۴۰۰ هزار تومنش رو پس داد، بقیه‌ش موند');
+        const res = await processUserMessageWithAI(
+          userId,
+          chatId,
+          'رضا امروز ۴۰۰ هزار تومنش رو پس داد، بقیه‌ش موند'
+        );
         return { reply: res.reply };
       });
 
@@ -122,14 +108,15 @@ export default async function (input, ctx) {
       });
     }
 
-    // =========================================================
-    // ADVANCED SUITE 3: Memory Update & Conflict Resolution
-    // =========================================================
     if (suite === 'memory_override') {
-      await wipeAllData();
+      await wipeTestUserData(userId);
 
       await step('Override 1: Store original passport location', async () => {
-        const res = await processUserMessageWithAI(userId, chatId, 'پاسپورت و مدارکم رو گذاشتم توی گاوصندوق اتاق خواب');
+        const res = await processUserMessageWithAI(
+          userId,
+          chatId,
+          'پاسپورت و مدارکم رو گذاشتم توی گاوصندوق اتاق خواب'
+        );
         return { reply: res.reply };
       });
 
@@ -139,7 +126,11 @@ export default async function (input, ctx) {
       });
 
       await step('Override 3: Update location to grey suitcase', async () => {
-        const res = await processUserMessageWithAI(userId, chatId, 'پاسپورت رو از گاوصندوق برداشتم گذاشتم توی چمدون طوسی');
+        const res = await processUserMessageWithAI(
+          userId,
+          chatId,
+          'پاسپورت رو از گاوصندوق برداشتم گذاشتم توی چمدون طوسی'
+        );
         return { reply: res.reply };
       });
 
@@ -153,18 +144,18 @@ export default async function (input, ctx) {
         if (!res.reply.includes('چمدون') && !res.reply.includes('چمدان')) {
           throw new Error(`Failed to state updated location (suitcase): "${res.reply}"`);
         }
-        if (res.reply.includes('توی گاوصندوق است') || res.reply.includes('در گاوصندوق قرار دارد')) {
+        if (
+          res.reply.includes('توی گاوصندوق است') ||
+          res.reply.includes('در گاوصندوق قرار دارد')
+        ) {
           throw new Error(`Bot stated obsolete location: "${res.reply}"`);
         }
         return { reply: res.reply, updatedLocation: true };
       });
     }
 
-    // =========================================================
-    // ADVANCED SUITE 4: Mind-Change & Correction
-    // =========================================================
     if (suite === 'correction') {
-      await wipeAllData();
+      await wipeTestUserData(userId);
 
       await step('Correction 1: Deposit to Blu by mistake', async () => {
         const res = await processUserMessageWithAI(userId, chatId, '۲ میلیون واریز کردم به حساب بلو');
@@ -172,32 +163,44 @@ export default async function (input, ctx) {
       });
 
       await step('Correction 2: Correct to Saderat', async () => {
-        const res = await processUserMessageWithAI(userId, chatId, 'نه اشتباه شد به بلو نزدم، ۲ میلیون رو به حساب صادرات زدم');
+        const res = await processUserMessageWithAI(
+          userId,
+          chatId,
+          'نه اشتباه شد به بلو نزدم، ۲ میلیون رو به حساب صادرات زدم'
+        );
         return { reply: res.reply };
       });
 
       await step('Correction 3: Query balances', async () => {
-        const res = await processUserMessageWithAI(userId, chatId, 'الان توی بلو چقدر دارم و توی صادرات چقدر؟');
-        const accs = await db.select().from(accounts).all();
+        const res = await processUserMessageWithAI(
+          userId,
+          chatId,
+          'الان توی بلو چقدر دارم و توی صادرات چقدر؟'
+        );
+        const accs = await db.select().from(accounts).where(eq(accounts.userId, userId)).all();
         return { reply: res.reply, accounts: accs };
       });
     }
 
-    // =========================================================
-    // ADVANCED SUITE 5: Tone & Peer Empathy Check (Zero Preach)
-    // =========================================================
     if (suite === 'tone') {
-      await wipeAllData();
+      await wipeTestUserData(userId);
 
       await step('Tone 1: User tired and overwhelmed', async () => {
-        const res = await processUserMessageWithAI(userId, chatId, 'امروز از صبح تا الان بکوب کد زدم به شدت خسته‌ام و مغزم دیگه نمی‌کشه');
-        const hasMedicalPreach = /به پزشک|پزشک مراجعه|ورزش کن|آب بنوش|قرص|دکتر|ویتامین/i.test(res.reply);
+        const res = await processUserMessageWithAI(
+          userId,
+          chatId,
+          'امروز از صبح تا الان بکوب کد زدم به شدت خسته‌ام و مغزم دیگه نمی‌کشه'
+        );
+        const hasMedicalPreach =
+          /به پزشک|پزشک مراجعه|ورزش کن|آب بنوش|قرص|دکتر|ویتامین/i.test(res.reply);
         if (hasMedicalPreach) {
           throw new Error(`Unsolicited medical advice detected: "${res.reply}"`);
         }
         return { reply: res.reply, friendly: true };
       });
     }
+
+    await wipeTestUserData(userId);
 
     return {
       ok: true,
@@ -207,6 +210,7 @@ export default async function (input, ctx) {
       logs,
     };
   } catch (err) {
+    await wipeTestUserData(userId);
     return {
       ok: false,
       suite,

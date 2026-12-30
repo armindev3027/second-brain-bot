@@ -1,29 +1,23 @@
-// handlers/callback_query.js — Handles inline keyboard button clicks
-import { api } from 'sdk';
+// handlers/callback_query.js — Handles inline keyboard button clicks with safe HTML & full CRUD
+import { api, db } from 'sdk';
+import { eq, and } from 'sdk/db';
+import { archiveNotes } from '../schema.js';
 import {
   startNewSession,
   getTokenUsageReport,
   getActionsPaginatedReport,
   toggleActionCompleted,
   deleteAction,
+  snoozeAction,
   getDebtsPaginatedReport,
   toggleFinancialSettled,
   deleteFinancial,
+  undoOrDeleteFinancial,
   getFinancialSummaryPaginated,
+  getPeopleAndNotesPaginatedReport,
 } from '../lib/archivist.js';
 import { setSetting, isUserAuthorized } from '../lib/config.js';
-import {
-  getMainMenuKeyboard,
-  getDebtsReport,
-  getExpensesReport,
-  getRemindersReport,
-  getCategoryReport,
-  getAllReport,
-  getStatsReport,
-  toggleItemStatus,
-  deleteItem,
-  getItem,
-} from '../lib/reports.js';
+import { sendSafeMessage, editSafeMessage } from '../lib/telegram.js';
 
 export default async function (query, ctx) {
   if (!query || !query.data) return;
@@ -35,7 +29,7 @@ export default async function (query, ctx) {
 
   const auth = await isUserAuthorized(userId);
   if (!auth.authorized) {
-    // Stealth Mode: Complete silent drop for unauthorized inline button clicks
+    // Stealth Mode: Silent drop for unauthorized inline button clicks
     try {
       await api.answerCallbackQuery({ callback_query_id: query.id });
     } catch {
@@ -49,16 +43,58 @@ export default async function (query, ctx) {
     if (data === 'chat:new') {
       await api.answerCallbackQuery({ callback_query_id: query.id, text: 'چت جدید آغاز شد!' });
       const nextSession = await startNewSession(userId);
-      await api.sendMessage({
+      await sendSafeMessage(api, {
         chat_id: chatId,
-        text: `🔄 *جلسه گفتگوی جدید آغاز شد! (#${nextSession})*\n\nحافظه کوتاه‌مدت قبلی ریست شد. سوابق و پرونده‌های شما در دیتابیس محفوظ است. بفرمایید!`,
-        parse_mode: 'Markdown',
+        text: `🔄 <b>جلسه گفتگوی جدید آغاز شد! (#${nextSession})</b>\n\nحافظه کوتاه‌مدت قبلی ریست شد. سوابق و پرونده‌های شما در دیتابیس محفوظ است. بفرمایید!`,
       });
       return;
     }
 
-    // Model Switcher Callback
+    // 0.1 One-Click Undo Callback (from Voice/Photo/Financial auto-commit)
+    if (data.startsWith('undo:')) {
+      const [, targetType, rawId] = data.split(':');
+      const id = parseInt(rawId, 10);
+
+      if (targetType === 'fin') {
+        const undone = await undoOrDeleteFinancial(userId, id);
+        await api.answerCallbackQuery({
+          callback_query_id: query.id,
+          text: undone ? '↩️ تراکنش لغو شد و موجودی بانک به حالت قبل برگشت.' : 'قبلاً حذف شده است.',
+        });
+      } else if (targetType === 'act') {
+        await deleteAction(userId, id);
+        await api.answerCallbackQuery({
+          callback_query_id: query.id,
+          text: '↩️ یادآور ثبت‌شده لغو و حذف شد.',
+        });
+      } else if (targetType === 'note') {
+        await db
+          .delete(archiveNotes)
+          .where(and(eq(archiveNotes.userId, userId), eq(archiveNotes.id, id)))
+          .run();
+        await api.answerCallbackQuery({
+          callback_query_id: query.id,
+          text: '↩️ یادداشت ثبت‌شده حذف شد.',
+        });
+      }
+
+      await editSafeMessage(api, {
+        chat_id: chatId,
+        message_id: messageId,
+        text: `↩️ <b>ثبت قبلی با موفقیت لغو و از دیتابیس برگشت داده شد.</b>`,
+      });
+      return;
+    }
+
+    // 1. Model Switcher Callback (Owner only)
     if (data.startsWith('model:')) {
+      if (!auth.isOwner) {
+        await api.answerCallbackQuery({
+          callback_query_id: query.id,
+          text: '⛔ فقط مالک ربات می‌تواند مدل هوش مصنوعی را تغییر دهد.',
+        });
+        return;
+      }
       const rawTarget = data.replace('model:', '');
       if (rawTarget.startsWith('openrouter:')) {
         const actualModel = rawTarget.replace('openrouter:', '');
@@ -77,22 +113,41 @@ export default async function (query, ctx) {
         });
       }
       const rep = await getTokenUsageReport(userId);
-      await api.editMessageText({
+      await editSafeMessage(api, {
         chat_id: chatId,
         message_id: messageId,
         text: rep.text,
-        parse_mode: 'Markdown',
         reply_markup: rep.keyboard,
       });
       return;
     }
 
     // ==========================================
-    // Actions / Reminders Paginated Callbacks
+    // 2. Actions / Reminders Paginated Callbacks
     // ==========================================
     if (data.startsWith('act:')) {
       const parts = data.split(':');
-      const actionType = parts[1]; // done, reopen, del, page, tab
+      const actionType = parts[1]; // done, reopen, del, snooze, page, tab
+
+      if (actionType === 'snooze') {
+        const id = parseInt(parts[2], 10);
+        const mins = parseInt(parts[3], 10) || 15;
+        const snoozed = await snoozeAction(userId, id, mins);
+        await api.answerCallbackQuery({
+          callback_query_id: query.id,
+          text: `💤 یادآور به ${mins} دقیقه دیگر موکول شد.`,
+        });
+        if (snoozed) {
+          const rep = await getActionsPaginatedReport(userId, 1, 'active');
+          await editSafeMessage(api, {
+            chat_id: chatId,
+            message_id: messageId,
+            text: rep.text,
+            reply_markup: rep.keyboard,
+          });
+        }
+        return;
+      }
 
       if (actionType === 'done') {
         const id = parseInt(parts[2], 10);
@@ -104,11 +159,10 @@ export default async function (query, ctx) {
           text: '✅ به عنوان انجام‌شده ثبت شد!',
         });
         const rep = await getActionsPaginatedReport(userId, page, filter);
-        await api.editMessageText({
+        await editSafeMessage(api, {
           chat_id: chatId,
           message_id: messageId,
           text: rep.text,
-          parse_mode: 'Markdown',
           reply_markup: rep.keyboard,
         });
         return;
@@ -124,11 +178,10 @@ export default async function (query, ctx) {
           text: '↩️ به وضعیت فعال بازگردانده شد.',
         });
         const rep = await getActionsPaginatedReport(userId, page, filter);
-        await api.editMessageText({
+        await editSafeMessage(api, {
           chat_id: chatId,
           message_id: messageId,
           text: rep.text,
-          parse_mode: 'Markdown',
           reply_markup: rep.keyboard,
         });
         return;
@@ -144,11 +197,10 @@ export default async function (query, ctx) {
           text: '🗑 مورد با موفقیت حذف شد.',
         });
         const rep = await getActionsPaginatedReport(userId, page, filter);
-        await api.editMessageText({
+        await editSafeMessage(api, {
           chat_id: chatId,
           message_id: messageId,
           text: rep.text,
-          parse_mode: 'Markdown',
           reply_markup: rep.keyboard,
         });
         return;
@@ -159,11 +211,10 @@ export default async function (query, ctx) {
         const filter = parts[3] || 'active';
         await api.answerCallbackQuery({ callback_query_id: query.id });
         const rep = await getActionsPaginatedReport(userId, page, filter);
-        await api.editMessageText({
+        await editSafeMessage(api, {
           chat_id: chatId,
           message_id: messageId,
           text: rep.text,
-          parse_mode: 'Markdown',
           reply_markup: rep.keyboard,
         });
         return;
@@ -174,11 +225,10 @@ export default async function (query, ctx) {
         const page = parseInt(parts[3], 10) || 1;
         await api.answerCallbackQuery({ callback_query_id: query.id });
         const rep = await getActionsPaginatedReport(userId, page, filter);
-        await api.editMessageText({
+        await editSafeMessage(api, {
           chat_id: chatId,
           message_id: messageId,
           text: rep.text,
-          parse_mode: 'Markdown',
           reply_markup: rep.keyboard,
         });
         return;
@@ -186,7 +236,7 @@ export default async function (query, ctx) {
     }
 
     // ==========================================
-    // Debts & Receivables Paginated Callbacks
+    // 3. Debts & Receivables Paginated Callbacks
     // ==========================================
     if (data.startsWith('fin:')) {
       const parts = data.split(':');
@@ -202,11 +252,10 @@ export default async function (query, ctx) {
           text: '✅ وضعیت تسویه تغییر کرد.',
         });
         const rep = await getDebtsPaginatedReport(userId, page, filter);
-        await api.editMessageText({
+        await editSafeMessage(api, {
           chat_id: chatId,
           message_id: messageId,
           text: rep.text,
-          parse_mode: 'Markdown',
           reply_markup: rep.keyboard,
         });
         return;
@@ -219,14 +268,13 @@ export default async function (query, ctx) {
         await deleteFinancial(userId, id);
         await api.answerCallbackQuery({
           callback_query_id: query.id,
-          text: '🗑 مورد حذف شد.',
+          text: '🗑 مورد حذف شد و اثر مالی آن برگشت خورد.',
         });
         const rep = await getDebtsPaginatedReport(userId, page, filter);
-        await api.editMessageText({
+        await editSafeMessage(api, {
           chat_id: chatId,
           message_id: messageId,
           text: rep.text,
-          parse_mode: 'Markdown',
           reply_markup: rep.keyboard,
         });
         return;
@@ -237,11 +285,10 @@ export default async function (query, ctx) {
         const filter = parts[3] || 'all';
         await api.answerCallbackQuery({ callback_query_id: query.id });
         const rep = await getDebtsPaginatedReport(userId, page, filter);
-        await api.editMessageText({
+        await editSafeMessage(api, {
           chat_id: chatId,
           message_id: messageId,
           text: rep.text,
-          parse_mode: 'Markdown',
           reply_markup: rep.keyboard,
         });
         return;
@@ -252,11 +299,10 @@ export default async function (query, ctx) {
         const page = parseInt(parts[3], 10) || 1;
         await api.answerCallbackQuery({ callback_query_id: query.id });
         const rep = await getDebtsPaginatedReport(userId, page, filter);
-        await api.editMessageText({
+        await editSafeMessage(api, {
           chat_id: chatId,
           message_id: messageId,
           text: rep.text,
-          parse_mode: 'Markdown',
           reply_markup: rep.keyboard,
         });
         return;
@@ -264,248 +310,64 @@ export default async function (query, ctx) {
     }
 
     // ==========================================
-    // Financial Summary Paginated Transactions
+    // 4. Financial Summary Paginated Transactions
     // ==========================================
     if (data.startsWith('summary:page:')) {
       const page = parseInt(data.replace('summary:page:', ''), 10) || 1;
       await api.answerCallbackQuery({ callback_query_id: query.id });
       const rep = await getFinancialSummaryPaginated(userId, page);
-      await api.editMessageText({
+      await editSafeMessage(api, {
         chat_id: chatId,
         message_id: messageId,
         text: rep.text,
-        parse_mode: 'Markdown',
         reply_markup: rep.keyboard,
       });
       return;
     }
 
-    // 1. Navigation Menus
-    if (data === 'menu:main') {
-      await api.answerCallbackQuery({ callback_query_id: query.id });
-      await api.editMessageText({
-        chat_id: chatId,
-        message_id: messageId,
-        text: `🧠 *منوی اصلی مغز دوم*\nلطفاً بخش مورد نظر خود را انتخاب کنید (بدون مصرف توکن):`,
-        parse_mode: 'Markdown',
-        reply_markup: getMainMenuKeyboard(),
-      });
-      return;
-    }
+    // ==========================================
+    // 5. Knowledge Graph (People & Notes) Callbacks
+    // ==========================================
+    if (data.startsWith('kn:')) {
+      const parts = data.split(':');
+      const actionType = parts[1]; // tab, page, delnote
 
-    if (data === 'list:debt') {
-      await api.answerCallbackQuery({ callback_query_id: query.id });
-      const rep = await getDebtsReport(userId);
-      await api.editMessageText({
-        chat_id: chatId,
-        message_id: messageId,
-        text: rep.text,
-        parse_mode: 'Markdown',
-        reply_markup: rep.keyboard,
-      });
-      return;
-    }
-
-    if (data === 'list:expense') {
-      await api.answerCallbackQuery({ callback_query_id: query.id });
-      const rep = await getExpensesReport(userId);
-      await api.editMessageText({
-        chat_id: chatId,
-        message_id: messageId,
-        text: rep.text,
-        parse_mode: 'Markdown',
-        reply_markup: rep.keyboard,
-      });
-      return;
-    }
-
-    if (data === 'list:reminder') {
-      await api.answerCallbackQuery({ callback_query_id: query.id });
-      const rep = await getRemindersReport(userId);
-      await api.editMessageText({
-        chat_id: chatId,
-        message_id: messageId,
-        text: rep.text,
-        parse_mode: 'Markdown',
-        reply_markup: rep.keyboard,
-      });
-      return;
-    }
-
-    if (data === 'list:academic') {
-      await api.answerCallbackQuery({ callback_query_id: query.id });
-      const rep = await getCategoryReport(userId, 'academic');
-      await api.editMessageText({
-        chat_id: chatId,
-        message_id: messageId,
-        text: rep.text,
-        parse_mode: 'Markdown',
-        reply_markup: rep.keyboard,
-      });
-      return;
-    }
-
-    if (data === 'list:note') {
-      await api.answerCallbackQuery({ callback_query_id: query.id });
-      const rep = await getCategoryReport(userId, 'note');
-      await api.editMessageText({
-        chat_id: chatId,
-        message_id: messageId,
-        text: rep.text,
-        parse_mode: 'Markdown',
-        reply_markup: rep.keyboard,
-      });
-      return;
-    }
-
-    if (data === 'list:all') {
-      await api.answerCallbackQuery({ callback_query_id: query.id });
-      const rep = await getAllReport(userId);
-      await api.editMessageText({
-        chat_id: chatId,
-        message_id: messageId,
-        text: rep.text,
-        parse_mode: 'Markdown',
-        reply_markup: rep.keyboard,
-      });
-      return;
-    }
-
-    if (data === 'stats') {
-      await api.answerCallbackQuery({ callback_query_id: query.id });
-      const rep = await getStatsReport(userId);
-      await api.editMessageText({
-        chat_id: chatId,
-        message_id: messageId,
-        text: rep.text,
-        parse_mode: 'Markdown',
-        reply_markup: rep.keyboard,
-      });
-      return;
-    }
-
-    if (data === 'help') {
-      await api.answerCallbackQuery({ callback_query_id: query.id });
-      const helpText =
-        `ℹ️ *راهنمای استفاده از ربات مغز دوم*\n\n` +
-        `📝 *ثبت اطلاعات:*\n` +
-        `تنها کافیست هر پیام، خرج، قرض، موعد یا یادداشتی دارید به زبان ساده و محاوره‌ای ارسال کنید.\n` +
-        `هوش مصنوعی آن را دسته‌بندی و در SQLite ذخیره می‌کند.\n\n` +
-        `⚡ *دستورات مستقیم (بدون توکن):*\n` +
-        `• /debts — بدهی‌ها و طلب‌ها\n` +
-        `• /expenses — هزینه‌ها و خرج‌ها\n` +
-        `• /reminders — یادآوری‌ها و کارها\n` +
-        `• /academic — امور درسی و دانشگاه\n` +
-        `• /notes — یادداشت‌ها\n` +
-        `• /stats — آمار کلی\n` +
-        `• /all — موارد اخیر\n` +
-        `• /search <متن> — جستجوی سریع\n` +
-        `• /key — وضعیت کلید هوش مصنوعی\n` +
-        `• /set_key <کلید> — تنظیم کلید Gemini\n\n` +
-        `📸 *رسید:* همراه عکس یک توضیح بنویسید تا فاکتور یا رسید مستقیماً در دیتابیس ثبت شود.`;
-
-      await api.editMessageText({
-        chat_id: chatId,
-        message_id: messageId,
-        text: helpText,
-        parse_mode: 'Markdown',
-        reply_markup: {
-          inline_keyboard: [[{ text: '🔙 بازگشت به منوی اصلی', callback_data: 'menu:main' }]],
-        },
-      });
-      return;
-    }
-
-    // 2. Action: Toggle status
-    if (data.startsWith('toggle:')) {
-      const id = parseInt(data.split(':')[1], 10);
-      const updated = await toggleItemStatus(id, userId);
-      if (updated) {
-        const statusLabel =
-          updated.status === 'active'
-            ? 'مورد دوباره فعال شد ⏳'
-            : updated.category === 'debt'
-            ? 'تسویه شد! ✅'
-            : 'تکمیل شد! ✅';
-
+      if (actionType === 'delnote') {
+        const noteId = parseInt(parts[2], 10);
+        const page = parseInt(parts[3], 10) || 1;
+        await db
+          .delete(archiveNotes)
+          .where(and(eq(archiveNotes.userId, userId), eq(archiveNotes.id, noteId)))
+          .run();
         await api.answerCallbackQuery({
           callback_query_id: query.id,
-          text: statusLabel,
+          text: '🗑 یادداشت حذف شد.',
         });
-
-        await api.editMessageText({
+        const rep = await getPeopleAndNotesPaginatedReport(userId, page, 'notes');
+        await editSafeMessage(api, {
           chat_id: chatId,
           message_id: messageId,
-          text: `📌 *وضعیت مورد #${id} به‌روزرسانی شد:*\n«${updated.title}»\nوضعیت جدید: *${statusLabel}*`,
-          parse_mode: 'Markdown',
-          reply_markup: {
-            inline_keyboard: [
-              [
-                { text: '↩️ تغییر مجدد', callback_data: `toggle:${id}` },
-                { text: '🗑 حذف', callback_data: `delete:${id}` },
-              ],
-              [{ text: '🔙 منوی اصلی', callback_data: 'menu:main' }],
-            ],
-          },
+          text: rep.text,
+          reply_markup: rep.keyboard,
         });
-      } else {
-        await api.answerCallbackQuery({
-          callback_query_id: query.id,
-          text: 'مورد پیدا نشد.',
-        });
+        return;
       }
-      return;
-    }
 
-    // 3. Action: Delete item
-    if (data.startsWith('delete:')) {
-      const id = parseInt(data.split(':')[1], 10);
-      const success = await deleteItem(id, userId);
-      if (success) {
-        await api.answerCallbackQuery({
-          callback_query_id: query.id,
-          text: 'مورد با موفقیت حذف شد 🗑',
-        });
-        await api.editMessageText({
-          chat_id: chatId,
-          message_id: messageId,
-          text: `🗑 مورد #${id} با موفقیت از دیتابیس حذف شد.`,
-          parse_mode: 'Markdown',
-          reply_markup: {
-            inline_keyboard: [[{ text: '🔙 بازگشت به منوی اصلی', callback_data: 'menu:main' }]],
-          },
-        });
-      } else {
-        await api.answerCallbackQuery({
-          callback_query_id: query.id,
-          text: 'مورد یافت نشد یا قبلاً حذف شده است.',
-        });
-      }
-      return;
-    }
-
-    // 4. Action: View photo
-    if (data.startsWith('photo:')) {
-      const id = parseInt(data.split(':')[1], 10);
-      const item = await getItem(id, userId);
-      if (item && item.photoFileId) {
+      if (actionType === 'tab' || actionType === 'page') {
+        const tab = parts[2] || 'people';
+        const page = parseInt(parts[3], 10) || 1;
         await api.answerCallbackQuery({ callback_query_id: query.id });
-        await api.sendPhoto({
+        const rep = await getPeopleAndNotesPaginatedReport(userId, page, tab);
+        await editSafeMessage(api, {
           chat_id: chatId,
-          photo: item.photoFileId,
-          caption: `📸 رسید ضمیمه شده برای: *${item.title}*`,
-          parse_mode: 'Markdown',
+          message_id: messageId,
+          text: rep.text,
+          reply_markup: rep.keyboard,
         });
-      } else {
-        await api.answerCallbackQuery({
-          callback_query_id: query.id,
-          text: 'عکسی برای این مورد ذخیره نشده است.',
-        });
+        return;
       }
-      return;
     }
 
-    // Default fallback
     await api.answerCallbackQuery({ callback_query_id: query.id });
   } catch (err) {
     console.error('Error handling callback_query:', err);

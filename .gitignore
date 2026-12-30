@@ -1,6 +1,9 @@
 # Dependencies
 node_modules/
 
+# Build output (rebuilt by `npm run build` / `npm run deploy`)
+dist/
+
 # Telegram Cloud CLI local state & credentials (contains bot tokens and local db state)
 .tgcloud/
 
