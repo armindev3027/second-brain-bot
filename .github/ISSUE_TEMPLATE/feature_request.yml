@@ -1,0 +1,31 @@
+name: ✨ درخواست قابلیت
+description: ایده یا قابلیت جدیدی پیشنهاد دهید
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: چه مشکلی را حل می‌کند؟
+      description: توضیح دهید الان چه چیزی سخت است یا کم است.
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: راه‌حل پیشنهادی
+      description: ایده‌ات را بنویس، حتی اگر جزئیات فنی نداری.
+  - type: dropdown
+    id: constraint
+    attributes:
+      label: آیا بدون سرور و رایگان قابل انجام است؟
+      options:
+        - بله (فقط کد، بدون سرویس جدید)
+        - با کلید اختیاری کاربر (BYO key)
+        - مطمئن نیستم
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: جایگزین‌ها یا پروژه‌های مشابه

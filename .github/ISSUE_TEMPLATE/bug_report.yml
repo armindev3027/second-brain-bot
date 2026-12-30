@@ -1,0 +1,50 @@
+name: 🐛 گزارش باگ
+description: یک رفتار نادرست یا خطا را گزارش کنید
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ممنون از گزارش شما! لطفاً **هیچ کلید API، توکن ربات یا داده شخصی** قرار ندهید.
+        برای آسیب‌پذیری‌های امنیتی به جای Issue از تب Security → Report a vulnerability استفاده کنید.
+  - type: dropdown
+    id: area
+    attributes:
+      label: بخش پروژه
+      options:
+        - ربات تلگرام / دستورات
+        - مالی / حسابداری
+        - یادآورها و cron
+        - مینی‌اپ
+        - هوش مصنوعی (Gemini/OpenRouter)
+        - مستندات
+        - سایر
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: چه اتفاقی افتاد؟
+      description: رفتار مشاهده‌شده و رفتار مورد انتظار را بنویسید.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: مراحل بازتولید
+      placeholder: |
+        1. پیام «...» را فرستادم
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: نسخه / کامیت
+      placeholder: v2.0.0 یا شناسه کامیت
+  - type: textarea
+    id: doctor
+    attributes:
+      label: خروجی /doctor یا /status (بدون اطلاعات حساس)
+      render: text
