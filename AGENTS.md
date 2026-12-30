@@ -16,6 +16,46 @@ There is no server to run locally and no `node_modules` to import from at runtim
 the only things available inside a module are the platform SDK and other modules
 in this project.
 
+## Current state (2026-12-30) — project memory
+
+**Second Brain v2.0.0** — free, serverless, Persian-first personal second brain;
+hard constraints: zero infrastructure, free tiers only, BYO AI key, MIT open source
+(not a hosted service). Repo: `github.com/armindev3027/second-brain-bot` (public).
+Deployed app id `9206430966`, Mini App URL `https://app9206430966.tgcloud.ai/`.
+
+- **Core code:** `tgcloud/lib/` — `finance.js` (deterministic double-entry ledger),
+  `persian.js` (Jalali + Tehran time + bank SMS parser), `graph.js` (entities/relations/
+  notes with `topicKey` + `superseded`), `context_router.js` (bounded-token retrieval),
+  `gemini.js` (Gemini + OpenRouter; media/voice needs Gemini key, OpenRouter is text-only),
+  `archivist.js`, `weather.js`, `search.js` (Wikipedia fa + DuckDuckGo), `telegram.js`,
+  `diagnostics.js` (`/doctor`). Endpoints: `api_dashboard` (initData-verified), `cron`,
+  `health`, `test_suite`/`test_advanced` (owner-only).
+- **Mini App:** `webapp/` (5 tabs: overview, finance, actions, knowledge, settings;
+  `?` no build framework; `scripts/build-webapp.js` copies to ignored `dist/`). When opened
+  outside Telegram it renders built-in demo data (`getLocalDemoData`) — used for screenshots.
+- **Docs/assets:** `README.md` (fa), `README.en.md`, `docs/ARCHITECTURE.md`, `SECURITY.md`,
+  `CONTRIBUTING.md`, `CHANGELOG.md`, `assets/banner.svg`, `docs/screenshots/01..05-*.jpg`,
+  `.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md`.
+- **CI:** `.github/workflows/test.yml` (tests + `node --check` + build on PR, no secrets),
+  `deploy.yml` (push to main → test/build/`tgcloud push --force`, uses `TGCLOUD_TOKEN` secret),
+  `cron.yml` (reminders every 5 min via endpoint; in-band delivery also runs on each message).
+- **Config gotcha:** `mini_app_url` default is now `''` (no hardcoded URL). After a fresh
+  deploy run `/set_miniapp https://app9206430966.tgcloud.ai/`; `/app` shows instructions
+  when unset. First `/start` claims ownership. AI keys are stored plaintext in `settings`;
+  key messages are deleted from chat.
+- **Commands:** `/start /help /app /new /reset /finances /reminders /debts /people /notes
+  /weather /briefing /backup /restore /usage /models /set_gemini /set_openrouter /provider
+  /set_miniapp /status /doctor /myid /owner /add_user /remove_user /set_owner`.
+- **Testing / local commands (Windows):** PS execution policy blocks `npm`; run
+  `node --test tests/*.test.js` (12 pass) and `node scripts/build-webapp.js`, or
+  `node node_modules/@tgcloud/cli/bin/tgcloud.js push --force` for deploy. `status` is read-only.
+  Never commit `.tgcloud/` or `dist/`; no secrets in repo.
+- **Next roadmap (priority order):** 1) hybrid semantic search with free Gemini embeddings +
+  grounded answers with citations; 2) Markdown/Obsidian + CSV export and import from Telegram
+  Saved Messages; 3) editable/mergeable memory + audit log; 4) budgets/alerts, savings goals,
+  installments, recurring transactions; 5) optional “Connections” tab (BYO keys: search,
+  Notion, ICS calendar, Whisper fallback, Gist backup); 6) Persian eval/benchmark + demo page.
+
 ## Layout
 
 Everything the platform runs lives in the **`tgcloud/`** folder. The rest of the
